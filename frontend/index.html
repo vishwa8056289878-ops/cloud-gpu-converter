@@ -249,7 +249,10 @@
     }
 
     function apiHeaders(extra = {}) {
-      return Object.assign({ "X-Pinggy-No-Screen": "1" }, extra);
+      return Object.assign({
+        "X-Pinggy-No-Screen": "1",
+        "ngrok-skip-browser-warning": "true",
+      }, extra);
     }
 
     function readBlobAsArrayBuffer(blob) {
@@ -326,6 +329,7 @@
           xhr.open("POST", `${apiBase}/api/upload/chunk/${uploadId}?chunk_index=${idx}&offset=${offset}`, true);
           xhr.setRequestHeader("Content-Type", "application/octet-stream");
           xhr.setRequestHeader("X-Pinggy-No-Screen", "1");
+          xhr.setRequestHeader("ngrok-skip-browser-warning", "true");
           xhr.timeout = 120000;
 
           xhr.upload.onprogress = (e) => {
@@ -440,8 +444,17 @@
       } else if (data.status === "completed") {
         stopMonitoring();
         setProgress(100, "Conversion Complete!", data.speed || "--", data.fps || "--", "Done");
-        downloadLink.href = `${apiBase}/api/download/${data.job_id}`;
-        downloadLink.setAttribute("download", data.output_filename || "converted.mp4");
+        const outName = data.output_filename || "converted.mp4";
+        const baseOrigin = apiBase || location.origin;
+        const dlUrl = `${baseOrigin}/api/download/${data.job_id}/${encodeURIComponent(outName)}`;
+        downloadLink.href = dlUrl;
+        downloadLink.setAttribute("download", outName);
+        downloadLink.onclick = (ev) => {
+          if (window.AndroidBridge && window.AndroidBridge.downloadVideo) {
+            ev.preventDefault();
+            window.AndroidBridge.downloadVideo(dlUrl, outName);
+          }
+        };
         downloadWrap.style.display = "flex";
         resetButtons();
       } else if (data.status === "failed") {
