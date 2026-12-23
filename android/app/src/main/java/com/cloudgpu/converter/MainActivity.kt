@@ -1,12 +1,15 @@
 package com.cloudgpu.converter
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.view.Gravity
@@ -16,6 +19,7 @@ import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 
 class MainActivity : AppCompatActivity() {
 
@@ -23,12 +27,32 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private val prefs by lazy { getSharedPreferences("cuda_forge_prefs", Context.MODE_PRIVATE) }
 
+    private val permLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { }
+
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val uris = if (result.resultCode == Activity.RESULT_OK && result.data != null) {
-            WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-        } else null
+        var uris: Array<Uri>? = null
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val data = result.data!!
+            val singleUri = data.data
+            if (singleUri != null) {
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        singleUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: Exception) { }
+                uris = arrayOf(singleUri)
+            } else if (data.clipData != null && data.clipData!!.itemCount > 0) {
+                val itemUri = data.clipData!!.getItemAt(0).uri
+                uris = arrayOf(itemUri)
+            } else {
+                uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, data)
+            }
+        }
         filePathCallback?.onReceiveValue(uris)
         filePathCallback = null
     }
@@ -36,6 +60,7 @@ class MainActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        requestMediaPermissions()
         window.statusBarColor = Color.parseColor("#0B0F19")
         if (prefs.getBoolean("keep_awake", true)) {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -46,7 +71,6 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.parseColor("#090D16"))
         }
 
-        // Sleek Native App Top Bar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#0F172A"))
@@ -86,6 +110,8 @@ class MainActivity : AppCompatActivity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.allowFileAccess = true
+            settings.allowContentAccess = true
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
             webViewClient = WebViewClient()
 
             webChromeClient = object : WebChromeClient() {
@@ -96,12 +122,28 @@ class MainActivity : AppCompatActivity() {
                 ): Boolean {
                     filePathCallback?.onReceiveValue(null)
                     filePathCallback = callback
+
+                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                        putExtra(
+                            Intent.EXTRA_MIME_TYPES,
+                            arrayOf("video/*", "application/x-matroska", "application/octet-stream")
+                        )
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                    }
                     return try {
-                        filePickerLauncher.launch(params.createIntent())
+                        filePickerLauncher.launch(intent)
                         true
                     } catch (e: Exception) {
-                        filePathCallback = null
-                        false
+                        try {
+                            filePickerLauncher.launch(params.createIntent())
+                            true
+                        } catch (_: Exception) {
+                            filePathCallback = null
+                            false
+                        }
                     }
                 }
             }
@@ -110,6 +152,7 @@ class MainActivity : AppCompatActivity() {
                 val request = DownloadManager.Request(Uri.parse(url)).apply {
                     setMimeType(mimeType)
                     addRequestHeader("User-Agent", userAgent)
+                    addRequestHeader("X-Pinggy-No-Screen", "1")
                     val filename = URLUtil.guessFileName(url, contentDisposition, mimeType)
                     setTitle(filename)
                     setDescription("Downloading GPU converted video...")
@@ -134,11 +177,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun requestMediaPermissions() {
+        val needed = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_VIDEO) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_MEDIA_VIDEO)
+            }
+        } else {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+        }
+        if (needed.isNotEmpty()) {
+            permLauncher.launch(needed.toTypedArray())
+        }
+    }
+
     private fun showWelcomeOrLoad() {
         val html = """
             <html><body style="background:#090d16;color:#e2e8f0;font-family:sans-serif;padding:28px;text-align:center;">
             <h2 style="color:#34d399;">Welcome to CUDA Forge</h2>
-            <p style="color:#94a3b8;font-size:14px;">Start Google Colab, copy your <b>.trycloudflare.com</b> link, and tap <b>⚙ Settings</b> at the top right to connect.</p>
+            <p style="color:#94a3b8;font-size:14px;">Start Google Colab, copy your <b>bore.pub / pinggy / trycloudflare</b> link, and tap <b>⚙ Settings</b> at the top right to connect.</p>
             </body></html>
         """.trimIndent()
         webView.loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
@@ -151,7 +210,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val urlInput = EditText(this).apply {
-            hint = "https://xxxx.trycloudflare.com"
+            hint = "http://bore.pub:12345 or https://..."
             setText(prefs.getString("server_url", ""))
         }
 
@@ -178,7 +237,12 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
-                if (url.isNotEmpty()) webView.loadUrl(url) else showWelcomeOrLoad()
+                if (url.isNotEmpty()) {
+                    webView.clearCache(true)
+                    webView.loadUrl(url)
+                } else {
+                    showWelcomeOrLoad()
+                }
             }
             .setNegativeButton("Cancel", null)
             .show()
