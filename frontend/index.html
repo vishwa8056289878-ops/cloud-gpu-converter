@@ -32,7 +32,7 @@
     <!-- Upload Dropzone -->
     <section id="dropZone" onclick="document.getElementById('fileInput').click()"
       class="glass rounded-2xl p-7 text-center border-2 border-dashed border-cyan-500/40 hover:border-cyan-400 transition cursor-pointer">
-      <input id="fileInput" type="file" accept="video/*,.mkv,.mov,.webm,.mp4" class="hidden" />
+      <input id="fileInput" type="file" accept="video/*,*/*" class="hidden" />
       <div class="text-4xl mb-2">🎬</div>
       <p id="fileLabel" class="font-semibold text-sm text-slate-200">Tap to choose a video from your phone</p>
       <p id="fileSub" class="text-xs text-slate-400 mt-1">MP4, MKV, MOV, WebM • 3x Parallel 5G Turbo Upload</p>
@@ -152,12 +152,12 @@
   <div id="settingsModal" class="fixed inset-0 bg-black/70 backdrop-blur-sm hidden items-center justify-center p-4 z-50">
     <div class="glass rounded-2xl p-5 w-full max-w-md space-y-4">
       <div class="flex justify-between items-center">
-        <h2 class="font-bold text-base">App Settings</h2>
+        <h2 class="font-bold text-base">Web Backend Override</h2>
         <button onclick="toggleSettings(false)" class="text-slate-400 text-lg">✕</button>
       </div>
       <div>
-        <label class="block text-xs text-slate-400 mb-1">Cloud Backend URL (leave blank if opened directly)</label>
-        <input id="apiBaseInput" type="url" placeholder="https://xxxx.trycloudflare.com"
+        <label class="block text-xs text-slate-400 mb-1">Leave blank when using APK Settings or direct link</label>
+        <input id="apiBaseInput" type="url" placeholder="Auto (same server)"
           class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm" />
       </div>
       <button onclick="saveSettings()" class="w-full py-2.5 rounded-xl bg-cyan-400 text-slate-950 font-bold text-sm">
@@ -175,14 +175,17 @@
     let currentJobId = null;
     let activeWs = null;
     let pollTimer = null;
-    let apiBase = localStorage.getItem("gpu_api_base") || "";
+
+    // Always use current server origin when served over HTTP/HTTPS (prevents stale URL bug in APK)
+    let apiBase = location.protocol.startsWith("http") ? "" : (localStorage.getItem("gpu_api_base") || "");
 
     const fileInput = document.getElementById("fileInput");
     fileInput.addEventListener("change", (e) => {
-      if (e.target.files.length > 0) {
+      if (e.target.files && e.target.files.length > 0) {
         selectedFile = e.target.files[0];
         document.getElementById("fileLabel").innerText = selectedFile.name;
         document.getElementById("fileSub").innerText = `${(selectedFile.size / (1024 * 1024)).toFixed(1)} MB ready`;
+        document.getElementById("errorBox").classList.add("hidden");
       }
     });
 
@@ -212,7 +215,8 @@
 
     function saveSettings() {
       apiBase = document.getElementById("apiBaseInput").value.trim().replace(/\/+$/, "");
-      localStorage.setItem("gpu_api_base", apiBase);
+      if (apiBase) localStorage.setItem("gpu_api_base", apiBase);
+      else localStorage.removeItem("gpu_api_base");
       toggleSettings(false);
       fetchGpuStatus();
     }
@@ -221,7 +225,7 @@
       if (isBusy) return;
       const badge = document.getElementById("gpuBadge");
       try {
-        const res = await fetch(`${apiBase}/api/gpu-status`);
+        const res = await fetch(`${apiBase}/api/gpu-status`, { headers: { "X-Pinggy-No-Screen": "1" } });
         const data = await res.json();
         if (data.has_cuda) {
           badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-400"></span> ${data.gpu_name} • ${data.vram_used_mb}/${data.vram_total_mb} MB VRAM`;
@@ -229,17 +233,22 @@
           badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-400"></span> CPU Fallback Mode`;
         }
       } catch {
-        badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-rose-500"></span> Disconnected (Tap ⚙️ to set Colab URL)`;
+        badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-rose-500"></span> Disconnected (Tap top ⚙️ Settings)`;
       }
     }
 
-    function uploadRawChunk(url, blob, onByteProgress) {
+    async function uploadRawChunk(url, blob, onByteProgress) {
+      if (userCancelled) throw new Error("Cancelled");
+      // Read slice to ArrayBuffer first so Android WebView content:// URIs never stall
+      const buffer = await blob.arrayBuffer();
+
       return new Promise((resolve, reject) => {
         if (userCancelled) return reject(new Error("Cancelled"));
         const xhr = new XMLHttpRequest();
         activeXhrs.push(xhr);
         xhr.open("POST", url);
         xhr.setRequestHeader("Content-Type", "application/octet-stream");
+        xhr.setRequestHeader("X-Pinggy-No-Screen", "1");
         xhr.timeout = 120000;
         xhr.upload.onprogress = (ev) => {
           if (ev.lengthComputable) onByteProgress(ev.loaded);
@@ -248,14 +257,14 @@
         xhr.onload = () => {
           cleanup();
           if (xhr.status >= 200 && xhr.status < 300) {
-            onByteProgress(blob.size);
+            onByteProgress(buffer.byteLength);
             resolve();
-          } else reject(new Error(`HTTP ${xhr.status}`));
+          } else reject(new Error(`Upload HTTP ${xhr.status}`));
         };
-        xhr.onerror = () => { cleanup(); reject(new Error("Network error")); };
-        xhr.ontimeout = () => { cleanup(); reject(new Error("Chunk timeout")); };
+        xhr.onerror = () => { cleanup(); reject(new Error("Network error during chunk upload")); };
+        xhr.ontimeout = () => { cleanup(); reject(new Error("Chunk upload timeout")); };
         xhr.onabort = () => { cleanup(); reject(new Error("Cancelled")); };
-        xhr.send(blob);
+        xhr.send(buffer);
       });
     }
 
@@ -301,12 +310,18 @@
     }
 
     async function startConversion() {
-      if (!selectedFile) return alert("Please pick a video first!");
-      const btn = document.getElementById("startBtn");
-      const cancelBtn = document.getElementById("cancelBtn");
       const card = document.getElementById("progressCard");
-      const dlBtn = document.getElementById("downloadBtn");
       const errBox = document.getElementById("errorBox");
+      const dlBtn = document.getElementById("downloadBtn");
+      const cancelBtn = document.getElementById("cancelBtn");
+      const btn = document.getElementById("startBtn");
+
+      if (!selectedFile) {
+        card.classList.remove("hidden");
+        errBox.innerText = "Please tap the box above and choose a video file first.";
+        errBox.classList.remove("hidden");
+        return;
+      }
 
       userCancelled = false;
       isBusy = true;
@@ -317,17 +332,23 @@
       cancelBtn.classList.remove("hidden");
       dlBtn.classList.add("hidden");
       errBox.classList.add("hidden");
+      updateBar("Connecting to Colab server...", 0, "0", "Init", "calc...");
 
       try {
-        // 3 parallel streams x 3 MB raw binary chunks (fast & stable over Cloudflare/Pinggy)
-        const CHUNK_SIZE = 3 * 1024 * 1024;
+        const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB chunks for smooth Android WebView RAM & 5G
         const totalChunks = Math.ceil(selectedFile.size / CHUNK_SIZE);
 
         const initForm = new FormData();
         initForm.append("filename", selectedFile.name);
         initForm.append("total_size", selectedFile.size);
         initForm.append("total_chunks", totalChunks);
-        const initRes = await fetch(`${apiBase}/api/upload/init`, { method: "POST", body: initForm });
+
+        const initRes = await fetch(`${apiBase}/api/upload/init`, {
+          method: "POST",
+          headers: { "X-Pinggy-No-Screen": "1" },
+          body: initForm,
+        });
+        if (!initRes.ok) throw new Error(`Server init failed (HTTP ${initRes.status})`);
         const { upload_id } = await initRes.json();
         currentUploadId = upload_id;
 
@@ -389,8 +410,12 @@
         compForm.append("audio_mode", document.getElementById("audioMode").value);
         compForm.append("hdr_to_sdr", document.getElementById("hdrToSdr").checked);
 
-        const compRes = await fetch(`${apiBase}/api/upload/complete/${upload_id}`, { method: "POST", body: compForm });
-        if (!compRes.ok) throw new Error("Upload verification failed");
+        const compRes = await fetch(`${apiBase}/api/upload/complete/${upload_id}`, {
+          method: "POST",
+          headers: { "X-Pinggy-No-Screen": "1" },
+          body: compForm,
+        });
+        if (!compRes.ok) throw new Error(`Upload complete failed (HTTP ${compRes.status})`);
         const { job_id } = await compRes.json();
         currentUploadId = null;
         currentJobId = job_id;
@@ -431,7 +456,7 @@
         pollTimer = setInterval(async () => {
           if (done || userCancelled) return;
           try {
-            const r = await fetch(`${apiBase}/api/job/${job_id}`);
+            const r = await fetch(`${apiBase}/api/job/${job_id}`, { headers: { "X-Pinggy-No-Screen": "1" } });
             if (r.ok) handleState(await r.json());
           } catch {}
         }, 1500);
@@ -439,7 +464,7 @@
         if (!userCancelled) {
           isBusy = false;
           cancelBtn.classList.add("hidden");
-          errBox.innerText = `Connection error: ${e.message}`;
+          errBox.innerText = `Upload error: ${e.message}`;
           errBox.classList.remove("hidden");
           btn.disabled = false;
         }
