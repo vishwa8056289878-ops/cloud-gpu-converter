@@ -1,21 +1,22 @@
 import os
 import re
+import socket
 import subprocess
 import sys
 import threading
 import time
-import urllib.request
+
+sys.stdout.reconfigure(line_buffering=True)
 
 
-def wait_for_server(url: str = "http://127.0.0.1:8000/api/gpu-status", timeout: int = 30) -> bool:
+def wait_for_port(host: str = "127.0.0.1", port: int = 8000, timeout: int = 60) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=2) as r:
-                if r.status == 200:
-                    return True
-        except Exception:
-            time.sleep(0.5)
+            with socket.create_connection((host, port), timeout=1):
+                return True
+        except OSError:
+            time.sleep(0.3)
     return False
 
 
@@ -45,6 +46,10 @@ def ensure_ssh_key():
 
 
 def main():
+    # Clean up any leftover server/tunnels from an earlier Colab run
+    subprocess.run("pkill -f 'uvicorn backend.main:app' || true", shell=True, stderr=subprocess.DEVNULL)
+    subprocess.run("pkill -f 'cloudflared tunnel' || true", shell=True, stderr=subprocess.DEVNULL)
+
     print("=== Checking NVIDIA GPU ===")
     subprocess.run(["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"], check=False)
 
@@ -73,32 +78,23 @@ def main():
         [sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
     )
 
-    if not wait_for_server():
-        print("❌ FastAPI failed to start on port 8000!")
+    if not wait_for_port("127.0.0.1", 8000, timeout=60):
+        print("❌ FastAPI failed to bind port 8000!")
         server.terminate()
         sys.exit(1)
 
     print("✅ FastAPI CUDA Server is READY on port 8000!")
-
-    # Direct Colab browser link (works on Chrome signed into your Google account)
-    try:
-        from google.colab.output import eval_js
-        proxy_url = eval_js("google.colab.kernel.proxyPort(8000)")
-        if proxy_url:
-            print(f"\n📱 [Colab Direct Chrome Link]:\n   {proxy_url}\n", flush=True)
-    except Exception:
-        pass
-
     ensure_ssh_key()
     found_urls = set()
     procs = [server]
 
-    print("4. Starting public tunnels (use ANY link that prints below)...", flush=True)
+    print("4. Starting public tunnels (use ANY link printed below)...")
 
-    # Tunnel A: localhost.run (works on Jio/Indian ISPs without Secure DNS)
+    # Tunnel A: localhost.run (usually best on Jio/Indian ISPs & Redmi 5G)
     lhr = subprocess.Popen(
         [
-            "ssh", "-T", "-o", "StrictHostKeyChecking=no",
+            "ssh", "-T", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
             "-o", "ServerAliveInterval=30",
             "-R", "80:127.0.0.1:8000", "nokey@localhost.run",
@@ -118,7 +114,8 @@ def main():
     # Tunnel B: Pinggy backup
     pinggy = subprocess.Popen(
         [
-            "ssh", "-T", "-o", "StrictHostKeyChecking=no",
+            "ssh", "-T", "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
             "-o", "ServerAliveInterval=30",
             "-p", "443", "-R0:127.0.0.1:8000", "a.pinggy.io",
