@@ -1,6 +1,5 @@
 import asyncio
 import os
-import shutil
 import subprocess
 import uuid
 from pathlib import Path
@@ -21,12 +20,20 @@ OUTPUT_DIR = WORK_DIR / "outputs"
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 
+MIME_MAP = {
+    ".mp4": "video/mp4",
+    ".mkv": "video/x-matroska",
+    ".webm": "video/webm",
+    ".mov": "video/quicktime",
+}
+
 app = FastAPI(title="CUDA Forge GPU Converter")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition"],
 )
 
 GPU_INFO = detect_gpu_and_encoders()
@@ -91,7 +98,6 @@ async def worker_loop():
             notify_ws(job)
         finally:
             JOB_PROCS.pop(job_id, None)
-            # Remove uploaded source file once encoding finishes/fails/cancels
             try:
                 if os.path.exists(job["input_path"]):
                     os.remove(job["input_path"])
@@ -131,8 +137,7 @@ async def upload_init(payload: Dict = Body(...)):
 
     upload_id = uuid.uuid4().hex
     dest_path = UPLOAD_DIR / f"{upload_id}_{filename}"
-    # Create sparse/empty file
-    with open(dest_path, "wb") as f:
+    with open(dest_path, "wb"):
         pass
 
     UPLOADS[upload_id] = {
@@ -292,9 +297,8 @@ async def ws_progress(websocket: WebSocket, job_id: str):
         WS_CLIENTS.get(job_id, set()).discard(websocket)
 
 
-def _delayed_cleanup(path: str, job_id: str):
-    import time
-    time.sleep(120)  # allow download managers / range retries before cleanup
+async def _delayed_cleanup(path: str, job_id: str):
+    await asyncio.sleep(300)  # keep file 5 min after transfer for retries/range requests
     try:
         if os.path.exists(path):
             os.remove(path)
@@ -303,8 +307,7 @@ def _delayed_cleanup(path: str, job_id: str):
     JOBS.pop(job_id, None)
 
 
-@app.get("/api/download/{job_id}")
-async def download_output(job_id: str):
+def _serve_output(job_id: str):
     job = JOBS.get(job_id)
     if not job or job["status"] != "completed":
         raise HTTPException(status_code=404, detail="Output not ready")
@@ -312,9 +315,22 @@ async def download_output(job_id: str):
     if not os.path.exists(out_path):
         raise HTTPException(status_code=404, detail="Output file missing")
 
+    ext = Path(job["output_filename"]).suffix.lower()
+    mime = MIME_MAP.get(ext, "video/mp4")
+
     return FastFileResponse(
         path=out_path,
         filename=job["output_filename"],
-        media_type="application/octet-stream",
+        media_type=mime,
         background=BackgroundTask(_delayed_cleanup, out_path, job_id),
     )
+
+
+@app.get("/api/download/{job_id}")
+async def download_output(job_id: str):
+    return _serve_output(job_id)
+
+
+@app.get("/api/download/{job_id}/{filename}")
+async def download_output_named(job_id: str, filename: str):
+    return _serve_output(job_id)
