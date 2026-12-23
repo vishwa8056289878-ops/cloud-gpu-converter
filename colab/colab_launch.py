@@ -15,7 +15,7 @@ def main():
     )
 
     if not os.path.exists("/usr/local/bin/ffmpeg_btbn"):
-        print("2. Downloading FFmpeg with NVIDIA NVENC/CUVID (~140 MB, please wait)...")
+        print("2. Downloading FFmpeg with NVIDIA NVENC/CUVID...")
         subprocess.run(
             "wget --progress=dot:giga https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz -O /tmp/ff.tar.xz && "
             "tar -xf /tmp/ff.tar.xz -C /tmp && "
@@ -27,8 +27,6 @@ def main():
             shell=True,
             check=True,
         )
-    else:
-        print("2. FFmpeg NVENC already installed.")
 
     if not os.path.exists("./cloudflared"):
         print("3. Downloading Cloudflare Tunnel...")
@@ -38,14 +36,20 @@ def main():
             check=True,
         )
 
-    print("4. Starting FastAPI CUDA Server on port 8000...")
+    print("4. Starting Turbo FastAPI CUDA Server...")
     server = subprocess.Popen(
-        [sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8000"]
+        [
+            sys.executable, "-m", "uvicorn", "backend.main:app",
+            "--host", "0.0.0.0", "--port", "8000",
+            "--http", "httptools", "--no-access-log",
+        ]
     )
     time.sleep(3)
 
-    print("5. Creating public HTTPS link (look below for https://....trycloudflare.com):")
-    tunnel = subprocess.Popen(["./cloudflared", "tunnel", "--url", "http://localhost:8000"])
+    print("5. Opening HTTP/2 Tunnel (copy the https://....trycloudflare.com link below):")
+    tunnel = subprocess.Popen(
+        ["./cloudflared", "tunnel", "--protocol", "http2", "--url", "http://localhost:8000"]
+    )
     try:
         tunnel.wait()
     except KeyboardInterrupt:
