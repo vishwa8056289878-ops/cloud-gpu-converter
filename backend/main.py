@@ -5,9 +5,9 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Dict, Set
+from typing import Dict, Optional, Set
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 
@@ -21,16 +21,24 @@ WORK_DIR.mkdir(parents=True, exist_ok=True)
 gpu_caps = GPUCapabilities()
 jobs: Dict[str, Dict] = {}
 uploads: Dict[str, Dict] = {}
+job_procs: Dict[str, asyncio.subprocess.Process] = {}
 ws_clients: Dict[str, Set[WebSocket]] = {}
 job_queue: asyncio.Queue = asyncio.Queue()
 
 
+class FastFileResponse(FileResponse):
+    chunk_size = 1024 * 1024  # 1 MB chunks instead of 64 KB for fast 5G downloads
+
+
 async def broadcast_job(job_id: str, payload: Dict):
+    if job_id not in jobs:
+        return
     jobs[job_id].update(payload)
+    safe_state = {k: v for k, v in jobs[job_id].items() if k not in ("input_path", "output_path", "options")}
     clients = list(ws_clients.get(job_id, set()))
     for ws in clients:
         try:
-            await ws.send_json(jobs[job_id])
+            await ws.send_json(safe_state)
         except Exception:
             ws_clients.get(job_id, set()).discard(ws)
 
@@ -39,7 +47,7 @@ async def queue_worker():
     while True:
         job_id = await job_queue.get()
         job = jobs.get(job_id)
-        if not job:
+        if not job or job.get("cancelled"):
             job_queue.task_done()
             continue
 
@@ -48,10 +56,12 @@ async def queue_worker():
         opts: ConvertOptions = job["options"]
 
         try:
-            await broadcast_job(job_id, {"status": "probing", "percent": 0.0})
+            await broadcast_job(job_id, {"status": "probing", "percent": 0.0, "eta_seconds": -1})
             media_info = await asyncio.to_thread(probe_media, input_path)
-            cmd = build_ffmpeg_command(input_path, output_path, opts, gpu_caps, media_info)
+            if jobs[job_id].get("cancelled"):
+                raise RuntimeError("Cancelled by user")
 
+            cmd = build_ffmpeg_command(input_path, output_path, opts, gpu_caps, media_info)
             await broadcast_job(
                 job_id,
                 {
@@ -61,30 +71,38 @@ async def queue_worker():
             )
 
             async def progress_cb(data: Dict):
-                await broadcast_job(job_id, data)
+                if not jobs[job_id].get("cancelled"):
+                    await broadcast_job(job_id, data)
 
-            await run_ffmpeg_job(cmd, media_info["duration"], progress_cb)
+            def register_proc(proc: asyncio.subprocess.Process):
+                job_procs[job_id] = proc
 
-            # Remove source immediately to save cloud disk space
+            await run_ffmpeg_job(cmd, media_info["duration"], progress_cb, on_start=register_proc)
+
             if os.path.exists(input_path):
                 os.remove(input_path)
 
-            await broadcast_job(
-                job_id,
-                {
-                    "status": "completed",
-                    "percent": 100.0,
-                    "eta_seconds": 0,
-                    "download_url": f"/api/download/{job_id}",
-                },
-            )
+            if not jobs[job_id].get("cancelled"):
+                await broadcast_job(
+                    job_id,
+                    {
+                        "status": "completed",
+                        "percent": 100.0,
+                        "eta_seconds": 0,
+                        "download_url": f"/api/download/{job_id}",
+                    },
+                )
         except Exception as exc:
             if os.path.exists(input_path):
                 os.remove(input_path)
             if os.path.exists(output_path):
                 os.remove(output_path)
-            await broadcast_job(job_id, {"status": "failed", "error": str(exc)})
+            if jobs[job_id].get("cancelled"):
+                await broadcast_job(job_id, {"status": "cancelled", "error": "Stopped by user"})
+            else:
+                await broadcast_job(job_id, {"status": "failed", "error": str(exc)})
         finally:
+            job_procs.pop(job_id, None)
             job_queue.task_done()
 
 
@@ -131,34 +149,66 @@ async def serve_frontend():
 
 @app.get("/api/gpu-status")
 async def get_gpu_status():
-    return gpu_caps.refresh()
+    return await asyncio.to_thread(gpu_caps.refresh)
 
 
 @app.post("/api/upload/init")
-async def init_upload(filename: str = Form(...), total_size: int = Form(...)):
+async def init_upload(
+    filename: str = Form(...),
+    total_size: int = Form(...),
+    total_chunks: int = Form(0),
+):
     upload_id = uuid.uuid4().hex
     safe_name = os.path.basename(filename) or "video.mp4"
-    temp_path = WORK_DIR / f"upload_{upload_id}_{safe_name}"
-    temp_path.touch()
+    target_path = str(WORK_DIR / f"upload_{upload_id}_{safe_name}")
+    # Create empty target file for zero-merge positional writes
+    with open(target_path, "wb"):
+        pass
+
     uploads[upload_id] = {
         "filename": safe_name,
-        "path": str(temp_path),
+        "path": target_path,
         "total_size": total_size,
-        "received": 0,
+        "total_chunks": total_chunks,
+        "received_chunks": set(),
     }
     return {"upload_id": upload_id}
 
 
+def _pwrite_chunk(path: str, offset: int, data: bytes):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        os.pwrite(fd, data, offset)
+    finally:
+        os.close(fd)
+
+
 @app.post("/api/upload/chunk/{upload_id}")
-async def upload_chunk(upload_id: str, chunk: UploadFile = File(...)):
+async def upload_chunk(
+    upload_id: str,
+    request: Request,
+    chunk_index: int = Query(0),
+    offset: Optional[int] = Query(default=None),
+):
     info = uploads.get(upload_id)
     if not info:
         raise HTTPException(status_code=404, detail="Upload session not found")
-    data = await chunk.read()
-    with open(info["path"], "ab") as f:
-        f.write(data)
-    info["received"] += len(data)
-    return {"received": info["received"]}
+
+    data = await request.body()
+    if offset is None:
+        raise HTTPException(status_code=400, detail="Missing byte offset")
+
+    await asyncio.to_thread(_pwrite_chunk, info["path"], offset, data)
+    info["received_chunks"].add(chunk_index)
+    return {"chunk_index": chunk_index, "size": len(data)}
+
+
+@app.post("/api/upload/cancel/{upload_id}")
+async def cancel_upload(upload_id: str):
+    info = uploads.pop(upload_id, None)
+    if info and os.path.exists(info["path"]):
+        os.remove(info["path"])
+    return {"status": "cancelled"}
 
 
 @app.post("/api/upload/complete/{upload_id}")
@@ -166,7 +216,7 @@ async def complete_upload(
     upload_id: str,
     output_format: str = Form("mp4"),
     video_codec: str = Form("h264"),
-    preset: str = Form("p4"),
+    preset: str = Form("p1"),
     rate_mode: str = Form("cq"),
     cq_value: int = Form(23),
     bitrate: str = Form("5M"),
@@ -177,6 +227,11 @@ async def complete_upload(
     info = uploads.pop(upload_id, None)
     if not info:
         raise HTTPException(status_code=404, detail="Upload session not found")
+
+    if info["total_chunks"] and len(info["received_chunks"]) < info["total_chunks"]:
+        if os.path.exists(info["path"]):
+            os.remove(info["path"])
+        raise HTTPException(status_code=400, detail="Incomplete upload chunks")
 
     job_id = uuid.uuid4().hex[:12]
     stem = Path(info["filename"]).stem
@@ -200,10 +255,11 @@ async def complete_upload(
         "job_id": job_id,
         "filename": out_filename,
         "status": "queued",
+        "cancelled": False,
         "percent": 0.0,
         "fps": 0.0,
         "speed": "0.0x",
-        "eta_seconds": 0,
+        "eta_seconds": -1,
         "input_path": info["path"],
         "output_path": output_path,
         "options": opts,
@@ -213,6 +269,29 @@ async def complete_upload(
 
     await job_queue.put(job_id)
     return {"job_id": job_id}
+
+
+@app.post("/api/job/{job_id}/cancel")
+async def cancel_job(job_id: str):
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    job["cancelled"] = True
+    proc = job_procs.get(job_id)
+    if proc and proc.returncode is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    if os.path.exists(job["input_path"]):
+        os.remove(job["input_path"])
+    if os.path.exists(job["output_path"]):
+        os.remove(job["output_path"])
+
+    await broadcast_job(job_id, {"status": "cancelled", "error": "Stopped by user"})
+    return {"status": "cancelled"}
 
 
 @app.get("/api/job/{job_id}")
@@ -254,4 +333,4 @@ async def download_result(job_id: str, background_tasks: BackgroundTasks):
     out_path = job["output_path"]
     filename = job["filename"]
     background_tasks.add_task(_delete_file, out_path)
-    return FileResponse(path=out_path, filename=filename, media_type="application/octet-stream")
+    return FastFileResponse(path=out_path, filename=filename, media_type="application/octet-stream")
