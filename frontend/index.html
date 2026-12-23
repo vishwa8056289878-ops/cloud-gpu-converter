@@ -1,3 +1,171 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>CUDA Forge — Cloud GPU Video Converter</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    body { background: radial-gradient(circle at top, #131c31 0%, #090d16 65%); min-height: 100vh; }
+    .glass { background: rgba(17, 24, 39, 0.75); backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,0.08); }
+  </style>
+</head>
+<body class="text-slate-100 antialiased pb-12">
+  <div class="max-w-2xl mx-auto px-4 pt-5 space-y-5">
+
+    <!-- Header + GPU Health Badge -->
+    <header class="glass rounded-2xl p-4 flex items-center justify-between gap-3">
+      <div>
+        <h1 class="text-lg font-bold tracking-tight bg-gradient-to-r from-emerald-400 to-cyan-400 bg-clip-text text-transparent">
+          CUDA Forge Converter
+        </h1>
+        <p id="gpuBadge" class="text-xs text-slate-400 mt-0.5 flex items-center gap-1.5">
+          <span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
+          Checking Cloud NVIDIA GPU...
+        </p>
+      </div>
+      <button onclick="toggleSettings(true)" class="p-2.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-slate-200" title="Settings">
+        ⚙️
+      </button>
+    </header>
+
+    <!-- Upload Dropzone -->
+    <section id="dropZone" onclick="document.getElementById('fileInput').click()"
+      class="glass rounded-2xl p-7 text-center border-2 border-dashed border-cyan-500/40 hover:border-cyan-400 transition cursor-pointer">
+      <input id="fileInput" type="file" accept="video/*,.mkv,.mov,.webm,.mp4" class="hidden" />
+      <div class="text-4xl mb-2">🎬</div>
+      <p id="fileLabel" class="font-semibold text-sm text-slate-200">Tap to choose a video from your phone</p>
+      <p id="fileSub" class="text-xs text-slate-400 mt-1">MP4, MKV, MOV, WebM • 3x Parallel 5G Turbo Upload</p>
+    </section>
+
+    <!-- Conversion Controls -->
+    <section class="glass rounded-2xl p-5 space-y-4">
+      <div class="grid grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Output Container</label>
+          <select id="outputFormat" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
+            <option value="mp4">MP4 (Universal)</option>
+            <option value="mkv">MKV (Matroska)</option>
+            <option value="mov">MOV (QuickTime)</option>
+            <option value="webm">WebM (Web)</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Video Encoder</label>
+          <select id="videoCodec" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
+            <option value="h264">H.264 (NVENC)</option>
+            <option value="hevc">H.265 / HEVC (NVENC)</option>
+            <option value="av1">AV1 (Auto-Fallback)</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Resolution (GPU Scale)</label>
+          <select id="resolution" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
+            <option value="original">Original (Zero-Copy Fast)</option>
+            <option value="2160">4K (2160p)</option>
+            <option value="1080">1080p Full HD</option>
+            <option value="720">720p HD</option>
+            <option value="480">480p SD</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">NVENC Speed Preset</label>
+          <select id="preset" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
+            <option value="p1" selected>p1 (Turbo Max Speed)</option>
+            <option value="p2">p2 (Very Fast)</option>
+            <option value="p4">p4 (Balanced)</option>
+            <option value="p6">p6 (High Quality)</option>
+            <option value="p7">p7 (Best Quality)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 gap-3">
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Rate Control</label>
+          <select id="rateMode" onchange="toggleRateInput()" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
+            <option value="cq">Constant Quality (CQ)</option>
+            <option value="bitrate">Target Bitrate</option>
+          </select>
+        </div>
+        <div id="cqBox">
+          <label class="block text-xs text-slate-400 mb-1">CQ Quality (<span id="cqNum">23</span>)</label>
+          <input id="cqValue" type="range" min="14" max="36" value="23" oninput="cqNum.innerText=this.value" class="w-full accent-cyan-400 mt-2" />
+        </div>
+        <div id="bitrateBox" class="hidden">
+          <label class="block text-xs text-slate-400 mb-1">Target Bitrate</label>
+          <input id="bitrate" type="text" value="6M" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm" />
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 gap-3 items-center pt-1">
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Audio Track</label>
+          <select id="audioMode" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
+            <option value="auto" selected>Fast Auto Copy / Safe</option>
+            <option value="copy">Direct Stream Copy</option>
+            <option value="aac">AAC 192k</option>
+            <option value="opus">Opus 160k</option>
+          </select>
+        </div>
+        <label class="flex items-center gap-2.5 pt-4 cursor-pointer text-sm text-slate-300">
+          <input id="hdrToSdr" type="checkbox" class="w-4 h-4 accent-cyan-400 rounded" />
+          HDR → SDR Tone Map
+        </label>
+      </div>
+
+      <button id="startBtn" onclick="startConversion()"
+        class="w-full py-3.5 rounded-xl font-bold text-slate-950 bg-gradient-to-r from-emerald-400 to-cyan-400 hover:opacity-95 active:scale-[0.99] transition">
+        🚀 Convert with Cloud GPU
+      </button>
+    </section>
+
+    <!-- Live Progress Card -->
+    <section id="progressCard" class="glass rounded-2xl p-5 hidden space-y-3">
+      <div class="flex justify-between items-center text-sm gap-2">
+        <span id="statusText" class="font-semibold text-cyan-300 truncate">Starting...</span>
+        <span id="pctText" class="font-mono font-bold shrink-0">0%</span>
+      </div>
+      <div class="w-full h-3 bg-slate-800 rounded-full overflow-hidden">
+        <div id="progressBar" class="h-full w-0 bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-200"></div>
+      </div>
+      <div class="grid grid-cols-3 text-xs text-slate-400 font-mono text-center pt-1">
+        <div>FPS/Rate: <span id="fpsText" class="text-slate-200">0</span></div>
+        <div>Speed: <span id="speedText" class="text-slate-200">0x</span></div>
+        <div>ETA: <span id="etaText" class="text-slate-200">--</span></div>
+      </div>
+
+      <button id="cancelBtn" onclick="stopProgress()"
+        class="hidden w-full py-2.5 rounded-xl font-bold text-sm bg-rose-500/20 text-rose-300 border border-rose-500/50 hover:bg-rose-500/30 transition">
+        ⏹ Stop / Cancel
+      </button>
+
+      <a id="downloadBtn" href="#" class="hidden block text-center w-full py-3 rounded-xl font-bold bg-emerald-500 text-slate-950 mt-2">
+        ⬇️ Download Converted Video
+      </a>
+      <p id="errorBox" class="hidden text-xs text-rose-400 bg-rose-950/50 border border-rose-800 rounded-xl p-3"></p>
+    </section>
+
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="fixed inset-0 bg-black/70 backdrop-blur-sm hidden items-center justify-center p-4 z-50">
+    <div class="glass rounded-2xl p-5 w-full max-w-md space-y-4">
+      <div class="flex justify-between items-center">
+        <h2 class="font-bold text-base">App Settings</h2>
+        <button onclick="toggleSettings(false)" class="text-slate-400 text-lg">✕</button>
+      </div>
+      <div>
+        <label class="block text-xs text-slate-400 mb-1">Cloud Backend URL (leave blank if opened directly)</label>
+        <input id="apiBaseInput" type="url" placeholder="https://xxxx.trycloudflare.com"
+          class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm" />
+      </div>
+      <button onclick="saveSettings()" class="w-full py-2.5 rounded-xl bg-cyan-400 text-slate-950 font-bold text-sm">
+        Save & Reconnect GPU
+      </button>
+    </div>
+  </div>
+
   <script>
     let selectedFile = null;
     let isBusy = false;
@@ -151,8 +319,8 @@
       errBox.classList.add("hidden");
 
       try {
-        // 6 parallel streams x 4 MB raw binary chunks (zero-merge pwrite on server)
-        const CHUNK_SIZE = 4 * 1024 * 1024;
+        // 3 parallel streams x 3 MB raw binary chunks (fast & stable over Cloudflare/Pinggy)
+        const CHUNK_SIZE = 3 * 1024 * 1024;
         const totalChunks = Math.ceil(selectedFile.size / CHUNK_SIZE);
 
         const initForm = new FormData();
@@ -164,7 +332,7 @@
         currentUploadId = upload_id;
 
         const loadedPerChunk = new Array(totalChunks).fill(0);
-        const samples = []; // Rolling 5-second speed window for accurate ETA
+        const samples = [];
         let nextIndex = 0;
         let lastUi = 0;
 
@@ -186,7 +354,7 @@
           const mbDone = (uploadedBytes / (1024 * 1024)).toFixed(1);
           const mbTot = (selectedFile.size / (1024 * 1024)).toFixed(1);
 
-          updateBar(`Uploading (${mbDone}/${mbTot} MB)...`, pct, `${mbps.toFixed(2)} MB/s`, "6x Turbo", formatEta(remSec));
+          updateBar(`Uploading (${mbDone}/${mbTot} MB)...`, pct, `${mbps.toFixed(2)} MB/s`, "3x Turbo", formatEta(remSec));
         };
 
         async function worker() {
@@ -205,7 +373,7 @@
           }
         }
 
-        await Promise.all(Array.from({ length: Math.min(6, totalChunks) }, () => worker()));
+        await Promise.all(Array.from({ length: Math.min(3, totalChunks) }, () => worker()));
         if (userCancelled) return;
 
         updateBar("Starting CUDA GPU...", 100, "-", "-", "calc...");
@@ -290,3 +458,5 @@
     fetchGpuStatus();
     setInterval(fetchGpuStatus, 10000);
   </script>
+</body>
+</html>
