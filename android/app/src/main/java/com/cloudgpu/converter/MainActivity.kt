@@ -17,6 +17,7 @@ import android.view.Gravity
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -60,7 +61,6 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Native top toolbar
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -135,8 +135,22 @@ class MainActivity : AppCompatActivity() {
         ws.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         ws.cacheMode = WebSettings.LOAD_NO_CACHE
 
+        webView.addJavascriptInterface(object {
+            @JavascriptInterface
+            fun downloadVideo(url: String, filename: String) {
+                runOnUiThread {
+                    startNativeDownload(url, filename)
+                }
+            }
+        }, "AndroidBridge")
+
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url?.toString() ?: return false
+                if (url.contains("/api/download/")) {
+                    startNativeDownload(url, null)
+                    return true
+                }
                 return false
             }
 
@@ -177,26 +191,60 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            try {
-                val request = DownloadManager.Request(Uri.parse(url))
-                val cookies = CookieManager.getInstance().getCookie(url)
-                if (!cookies.isNullOrEmpty()) request.addRequestHeader("Cookie", cookies)
-                request.addRequestHeader("User-Agent", userAgent)
-                request.addRequestHeader("X-Pinggy-No-Screen", "1")
+        webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            startNativeDownload(url, guessed)
+        }
+    }
 
-                val filename = URLUtil.guessFileName(url, contentDisposition, mimeType ?: "video/mp4")
-                request.setTitle(filename)
-                request.setDescription("Downloading GPU converted video")
-                request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
-
-                val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                dm.enqueue(request)
-                Toast.makeText(this, "Downloading $filename to Downloads...", Toast.LENGTH_LONG).show()
-            } catch (e: Exception) {
-                Toast.makeText(this, "Download failed: ${e.message}", Toast.LENGTH_LONG).show()
+    private fun startNativeDownload(rawUrl: String, suggestedName: String?) {
+        try {
+            val fullUrl = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) {
+                rawUrl
+            } else {
+                val base = getSavedUrl().trimEnd('/')
+                if (rawUrl.startsWith("/")) "$base$rawUrl" else "$base/$rawUrl"
             }
+
+            val uri = Uri.parse(fullUrl)
+            val pathName = uri.lastPathSegment
+            var filename = when {
+                !suggestedName.isNullOrBlank() && !suggestedName.endsWith(".html", true) && !suggestedName.endsWith(".htm", true) -> suggestedName
+                !pathName.isNullOrBlank() && pathName.contains(".") -> pathName
+                else -> "converted_gpu.mp4"
+            }
+            if (!filename.contains(".")) {
+                filename = "$filename.mp4"
+            }
+
+            val ext = filename.substringAfterLast('.', "mp4").lowercase()
+            val mime = when (ext) {
+                "mkv" -> "video/x-matroska"
+                "webm" -> "video/webm"
+                "mov" -> "video/quicktime"
+                else -> "video/mp4"
+            }
+
+            val request = DownloadManager.Request(uri)
+            val cookies = CookieManager.getInstance().getCookie(fullUrl)
+            if (!cookies.isNullOrEmpty()) request.addRequestHeader("Cookie", cookies)
+            request.addRequestHeader("User-Agent", "CUDAForge-Downloader/1.0")
+            request.addRequestHeader("X-Pinggy-No-Screen", "1")
+            request.addRequestHeader("ngrok-skip-browser-warning", "true")
+
+            request.setMimeType(mime)
+            request.setTitle(filename)
+            request.setDescription("Downloading GPU converted video")
+            request.setAllowedOverMetered(true)
+            request.setAllowedOverRoaming(true)
+            request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
+
+            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            dm.enqueue(request)
+            Toast.makeText(this, "Downloading $filename to Downloads...", Toast.LENGTH_LONG).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Download failed: ${e.message}", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -256,7 +304,10 @@ class MainActivity : AppCompatActivity() {
             url = "http://$url"
         }
         webView.clearCache(true)
-        val headers = mapOf("X-Pinggy-No-Screen" to "1")
+        val headers = mapOf(
+            "X-Pinggy-No-Screen" to "1",
+            "ngrok-skip-browser-warning" to "true"
+        )
         webView.loadUrl(url, headers)
     }
 
@@ -267,13 +318,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         val hintLabel = TextView(this).apply {
-            text = "Paste your Colab Bore or Pinggy URL:\nExample: http://bore.pub:12345"
+            text = "Paste your Colab Pinggy or Bore URL:\nExample: https://xxxx.run.pinggy-free.link"
             textSize = 13f
         }
 
         val urlInput = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            hint = "http://bore.pub:XXXXX"
+            hint = "https://xxxx.run.pinggy-free.link"
             setText(getSavedUrl())
         }
 
