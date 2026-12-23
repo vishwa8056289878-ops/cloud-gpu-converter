@@ -1,336 +1,408 @@
 import asyncio
 import os
+import re
 import shutil
-import time
 import uuid
-from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional, Set
+from zoneinfo import ZoneInfo
 
-from fastapi import BackgroundTasks, FastAPI, Form, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
+import aiofiles
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
-from backend.ffmpeg_worker import ConvertOptions, GPUCapabilities, build_ffmpeg_command, probe_media, run_ffmpeg_job
-
-BASE_DIR = Path(__file__).resolve().parent.parent
-FRONTEND_HTML = BASE_DIR / "frontend" / "index.html"
-WORK_DIR = Path("/tmp/gpu_converter_jobs")
+WORK_DIR = Path("/content/work") if Path("/content").exists() else Path("./work")
 WORK_DIR.mkdir(parents=True, exist_ok=True)
+EST = ZoneInfo("America/New_York")
 
-gpu_caps = GPUCapabilities()
-jobs: Dict[str, Dict] = {}
-uploads: Dict[str, Dict] = {}
-job_procs: Dict[str, asyncio.subprocess.Process] = {}
-ws_clients: Dict[str, Set[WebSocket]] = {}
-job_queue: asyncio.Queue = asyncio.Queue()
+app = FastAPI(title="Cloud GPU Converter (T4 NVENC)")
+JOBS: dict[str, dict] = {}
 
 
-class FastFileResponse(FileResponse):
-    chunk_size = 1024 * 1024  # 1 MB chunks instead of 64 KB for fast 5G downloads
+def now_est() -> str:
+    return datetime.now(EST).strftime("%Y-%m-%d %I:%M:%S %p %Z")
 
 
-async def broadcast_job(job_id: str, payload: Dict):
-    if job_id not in jobs:
-        return
-    jobs[job_id].update(payload)
-    safe_state = {k: v for k, v in jobs[job_id].items() if k not in ("input_path", "output_path", "options")}
-    clients = list(ws_clients.get(job_id, set()))
-    for ws in clients:
-        try:
-            await ws.send_json(safe_state)
-        except Exception:
-            ws_clients.get(job_id, set()).discard(ws)
+async def get_duration_us(video_path: Path) -> int:
+    proc = await asyncio.create_subprocess_exec(
+        "ffprobe",
+        "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        str(video_path),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    out, _ = await proc.communicate()
+    try:
+        return int(float(out.decode().strip()) * 1_000_000)
+    except Exception:
+        return 0
 
 
-async def queue_worker():
+def build_ffmpeg_cmd(
+    in_path: Path,
+    out_path: Path,
+    codec: str,
+    cq: int,
+    preset: str,
+    height: int,
+    full_cuda: bool,
+) -> list[str]:
+    cmd = ["ffmpeg", "-y"]
+    if full_cuda:
+        cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    else:
+        cmd += ["-hwaccel", "auto"]
+
+    cmd += ["-i", str(in_path)]
+
+    if height > 0:
+        if full_cuda:
+            cmd += ["-vf", f"scale_cuda=-2:{height}:format=nv12"]
+        else:
+            cmd += ["-vf", f"scale=-2:{height},format=yuv420p"]
+
+    cmd += [
+        "-c:v", codec,
+        "-preset", preset,
+        "-tune", "hq",
+        "-rc", "vbr",
+        "-cq", str(cq),
+        "-b:v", "0",
+        "-c:a", "copy",
+        "-movflags", "+faststart",
+        "-progress", "pipe:1",
+        "-nostats",
+        str(out_path),
+    ]
+    return cmd
+
+
+async def execute_ffmpeg(job: dict, cmd: list[str], total_us: int) -> tuple[int, str]:
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    speed_val = 1.0
+    out_us = 0
     while True:
-        job_id = await job_queue.get()
-        job = jobs.get(job_id)
-        if not job or job.get("cancelled"):
-            job_queue.task_done()
-            continue
-
-        input_path = job["input_path"]
-        output_path = job["output_path"]
-        opts: ConvertOptions = job["options"]
-
-        try:
-            await broadcast_job(job_id, {"status": "probing", "percent": 0.0, "eta_seconds": -1})
-            media_info = await asyncio.to_thread(probe_media, input_path)
-            if jobs[job_id].get("cancelled"):
-                raise RuntimeError("Cancelled by user")
-
-            cmd = build_ffmpeg_command(input_path, output_path, opts, gpu_caps, media_info)
-            await broadcast_job(
-                job_id,
-                {
-                    "status": "processing",
-                    "encoder_used": next((cmd[i + 1] for i, x in enumerate(cmd) if x == "-c:v"), "unknown"),
-                },
-            )
-
-            async def progress_cb(data: Dict):
-                if not jobs[job_id].get("cancelled"):
-                    await broadcast_job(job_id, data)
-
-            def register_proc(proc: asyncio.subprocess.Process):
-                job_procs[job_id] = proc
-
-            await run_ffmpeg_job(cmd, media_info["duration"], progress_cb, on_start=register_proc)
-
-            if os.path.exists(input_path):
-                os.remove(input_path)
-
-            if not jobs[job_id].get("cancelled"):
-                await broadcast_job(
-                    job_id,
-                    {
-                        "status": "completed",
-                        "percent": 100.0,
-                        "eta_seconds": 0,
-                        "download_url": f"/api/download/{job_id}",
-                    },
-                )
-        except Exception as exc:
-            if os.path.exists(input_path):
-                os.remove(input_path)
-            if os.path.exists(output_path):
-                os.remove(output_path)
-            if jobs[job_id].get("cancelled"):
-                await broadcast_job(job_id, {"status": "cancelled", "error": "Stopped by user"})
-            else:
-                await broadcast_job(job_id, {"status": "failed", "error": str(exc)})
-        finally:
-            job_procs.pop(job_id, None)
-            job_queue.task_done()
-
-
-async def cleanup_stale_files():
-    while True:
-        await asyncio.sleep(900)
-        now = time.time()
-        for item in WORK_DIR.iterdir():
+        line = await proc.stdout.readline()
+        if not line:
+            break
+        text = line.decode(errors="ignore").strip()
+        if text.startswith("out_time_us="):
             try:
-                if now - item.stat().st_mtime > 3600:
-                    if item.is_dir():
-                        shutil.rmtree(item, ignore_errors=True)
-                    else:
-                        item.unlink(missing_ok=True)
-            except Exception:
+                out_us = max(0, int(text.split("=", 1)[1]))
+            except ValueError:
                 pass
+        elif text.startswith("speed="):
+            m = re.search(r"([\d.]+)x", text)
+            if m:
+                speed_val = max(0.1, float(m.group(1)))
+                job["speed"] = f"{speed_val:.1f}x"
+        elif text == "progress=continue" and total_us > 0:
+            pct = min(99.9, (out_us / total_us) * 100.0)
+            rem_sec = max(0.0, ((total_us - out_us) / 1_000_000) / speed_val)
+            job["progress"] = round(pct, 1)
+            job["eta_sec"] = round(rem_sec, 1)
+
+    _, err = await proc.communicate()
+    return proc.returncode, err.decode(errors="ignore")
 
 
-@asynccontextmanager
-async def lifespan(_: FastAPI):
-    worker_task = asyncio.create_task(queue_worker())
-    cleanup_task = asyncio.create_task(cleanup_stale_files())
-    yield
-    worker_task.cancel()
-    cleanup_task.cancel()
+async def run_nvenc(job_id: str, codec: str, cq: int, preset: str, height: int):
+    job = JOBS[job_id]
+    in_path = Path(job["input"])
+    out_path = Path(job["output"])
+    job["status"] = "encoding"
+    job["started_est"] = now_est()
+
+    total_us = await get_duration_us(in_path)
+
+    # Try full GPU NVDEC -> NVENC first
+    cmd_gpu = build_ffmpeg_cmd(in_path, out_path, codec, cq, preset, height, full_cuda=True)
+    rc, err = await execute_ffmpeg(job, cmd_gpu, total_us)
+
+    # Automatic fallback (e.g. AV1 input on T4, or odd pixel format)
+    if rc != 0:
+        job["progress"] = 0.0
+        cmd_fb = build_ffmpeg_cmd(in_path, out_path, codec, cq, preset, height, full_cuda=False)
+        rc, err = await execute_ffmpeg(job, cmd_fb, total_us)
+
+    if rc == 0 and out_path.exists():
+        job["status"] = "done"
+        job["progress"] = 100.0
+        job["eta_sec"] = 0.0
+        job["finished_est"] = now_est()
+        job["output_mb"] = round(out_path.stat().st_size / (1024 * 1024), 2)
+        # Remove raw upload to save Colab disk space
+        if in_path.exists():
+            in_path.unlink(missing_ok=True)
+    else:
+        job["status"] = "error"
+        job["error"] = err[-1000:]
 
 
-app = FastAPI(title="Cloud GPU Video Converter", lifespan=lifespan)
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-@app.get("/", response_class=HTMLResponse)
-async def serve_frontend():
-    if FRONTEND_HTML.exists():
-        return HTMLResponse(FRONTEND_HTML.read_text(encoding="utf-8"))
-    return HTMLResponse("<h1>Frontend not found</h1>", status_code=404)
-
-
-@app.get("/api/gpu-status")
-async def get_gpu_status():
-    return await asyncio.to_thread(gpu_caps.refresh)
+@app.get("/health")
+async def health():
+    return {"ok": True, "time_est": now_est()}
 
 
 @app.post("/api/upload/init")
-async def init_upload(
-    filename: str = Form(...),
-    total_size: int = Form(...),
-    total_chunks: int = Form(0),
-):
-    upload_id = uuid.uuid4().hex
-    safe_name = os.path.basename(filename) or "video.mp4"
-    target_path = str(WORK_DIR / f"upload_{upload_id}_{safe_name}")
-    # Create empty target file for zero-merge positional writes
-    with open(target_path, "wb"):
-        pass
+async def upload_init(request: Request):
+    data = await request.json()
+    filename = Path(data["filename"]).name
+    size = int(data["size"])
+    job_id = uuid.uuid4().hex[:10]
+    job_dir = WORK_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    in_path = job_dir / f"in_{filename}"
 
-    uploads[upload_id] = {
-        "filename": safe_name,
-        "path": target_path,
-        "total_size": total_size,
-        "total_chunks": total_chunks,
-        "received_chunks": set(),
-    }
-    return {"upload_id": upload_id}
+    with open(in_path, "wb") as f:
+        f.truncate(size)
 
-
-def _pwrite_chunk(path: str, offset: int, data: bytes):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
-    try:
-        os.pwrite(fd, data, offset)
-    finally:
-        os.close(fd)
-
-
-@app.post("/api/upload/chunk/{upload_id}")
-async def upload_chunk(
-    upload_id: str,
-    request: Request,
-    chunk_index: int = Query(0),
-    offset: Optional[int] = Query(default=None),
-):
-    info = uploads.get(upload_id)
-    if not info:
-        raise HTTPException(status_code=404, detail="Upload session not found")
-
-    data = await request.body()
-    if offset is None:
-        raise HTTPException(status_code=400, detail="Missing byte offset")
-
-    await asyncio.to_thread(_pwrite_chunk, info["path"], offset, data)
-    info["received_chunks"].add(chunk_index)
-    return {"chunk_index": chunk_index, "size": len(data)}
-
-
-@app.post("/api/upload/cancel/{upload_id}")
-async def cancel_upload(upload_id: str):
-    info = uploads.pop(upload_id, None)
-    if info and os.path.exists(info["path"]):
-        os.remove(info["path"])
-    return {"status": "cancelled"}
-
-
-@app.post("/api/upload/complete/{upload_id}")
-async def complete_upload(
-    upload_id: str,
-    output_format: str = Form("mp4"),
-    video_codec: str = Form("h264"),
-    preset: str = Form("p1"),
-    rate_mode: str = Form("cq"),
-    cq_value: int = Form(23),
-    bitrate: str = Form("5M"),
-    resolution: str = Form("original"),
-    audio_mode: str = Form("auto"),
-    hdr_to_sdr: bool = Form(False),
-):
-    info = uploads.pop(upload_id, None)
-    if not info:
-        raise HTTPException(status_code=404, detail="Upload session not found")
-
-    if info["total_chunks"] and len(info["received_chunks"]) < info["total_chunks"]:
-        if os.path.exists(info["path"]):
-            os.remove(info["path"])
-        raise HTTPException(status_code=400, detail="Incomplete upload chunks")
-
-    job_id = uuid.uuid4().hex[:12]
-    stem = Path(info["filename"]).stem
-    ext = output_format.lower().strip(".")
-    out_filename = f"{stem}_gpu.{ext}"
-    output_path = str(WORK_DIR / f"out_{job_id}_{out_filename}")
-
-    opts = ConvertOptions(
-        output_format=ext,
-        video_codec=video_codec,
-        preset=preset,
-        rate_mode=rate_mode,
-        cq_value=cq_value,
-        bitrate=bitrate,
-        resolution=resolution,
-        audio_mode=audio_mode,
-        hdr_to_sdr=hdr_to_sdr,
-    )
-
-    jobs[job_id] = {
-        "job_id": job_id,
-        "filename": out_filename,
-        "status": "queued",
-        "cancelled": False,
-        "percent": 0.0,
-        "fps": 0.0,
-        "speed": "0.0x",
-        "eta_seconds": -1,
-        "input_path": info["path"],
-        "output_path": output_path,
-        "options": opts,
-        "download_url": None,
+    JOBS[job_id] = {
+        "status": "uploading",
+        "progress": 0.0,
+        "eta_sec": None,
+        "speed": "-",
+        "started_est": now_est(),
+        "finished_est": None,
+        "input": str(in_path),
+        "output": str(job_dir / f"t4_{Path(filename).stem}.mp4"),
+        "output_mb": None,
         "error": None,
     }
-
-    await job_queue.put(job_id)
     return {"job_id": job_id}
 
 
-@app.post("/api/job/{job_id}/cancel")
-async def cancel_job(job_id: str):
-    job = jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-
-    job["cancelled"] = True
-    proc = job_procs.get(job_id)
-    if proc and proc.returncode is None:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-
-    if os.path.exists(job["input_path"]):
-        os.remove(job["input_path"])
-    if os.path.exists(job["output_path"]):
-        os.remove(job["output_path"])
-
-    await broadcast_job(job_id, {"status": "cancelled", "error": "Stopped by user"})
-    return {"status": "cancelled"}
+@app.put("/api/upload/chunk/{job_id}")
+async def upload_chunk(job_id: str, offset: int, request: Request):
+    if job_id not in JOBS:
+        raise HTTPException(404, "Job not found")
+    in_path = Path(JOBS[job_id]["input"])
+    body = await request.body()
+    async with aiofiles.open(in_path, "r+b") as f:
+        await f.seek(offset)
+        await f.write(body)
+    return {"ok": True, "bytes": len(body)}
 
 
-@app.get("/api/job/{job_id}")
-async def get_job_status(job_id: str):
-    job = jobs.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return {k: v for k, v in job.items() if k not in ("input_path", "output_path", "options")}
+@app.post("/api/encode/{job_id}")
+async def start_encode(
+    job_id: str,
+    codec: str = "h264_nvenc",
+    cq: int = 23,
+    preset: str = "p2",
+    height: int = 0,
+):
+    if job_id not in JOBS:
+        raise HTTPException(404, "Job not found")
+    if codec not in ("h264_nvenc", "hevc_nvenc"):
+        raise HTTPException(400, "Invalid codec")
+    if preset not in ("p1", "p2", "p3", "p4", "p5"):
+        preset = "p2"
+
+    asyncio.create_task(run_nvenc(job_id, codec, cq, preset, height))
+    return {"started": True}
 
 
-@app.websocket("/ws/progress/{job_id}")
-async def ws_progress(websocket: WebSocket, job_id: str):
-    await websocket.accept()
-    ws_clients.setdefault(job_id, set()).add(websocket)
-    try:
-        if job_id in jobs:
-            safe_state = {k: v for k, v in jobs[job_id].items() if k not in ("input_path", "output_path", "options")}
-            await websocket.send_json(safe_state)
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        ws_clients.get(job_id, set()).discard(websocket)
-
-
-def _delete_file(path: str):
-    try:
-        if os.path.exists(path):
-            os.remove(path)
-    except Exception:
-        pass
+@app.get("/api/status/{job_id}")
+async def status(job_id: str):
+    if job_id not in JOBS:
+        raise HTTPException(404, "Job not found")
+    return JOBS[job_id]
 
 
 @app.get("/api/download/{job_id}")
-async def download_result(job_id: str, background_tasks: BackgroundTasks):
-    job = jobs.get(job_id)
-    if not job or not os.path.exists(job["output_path"]):
-        raise HTTPException(status_code=404, detail="Converted file not found or already cleaned up")
+async def download(job_id: str):
+    if job_id not in JOBS or JOBS[job_id]["status"] != "done":
+        raise HTTPException(404, "Output not ready")
+    out_path = Path(JOBS[job_id]["output"])
+    return FileResponse(out_path, filename=out_path.name, media_type="video/mp4")
 
-    out_path = job["output_path"]
-    filename = job["filename"]
-    background_tasks.add_task(_delete_file, out_path)
-    return FastFileResponse(path=out_path, filename=filename, media_type="application/octet-stream")
+
+@app.delete("/api/cleanup/{job_id}")
+async def cleanup(job_id: str):
+    job_dir = WORK_DIR / job_id
+    if job_dir.exists():
+        shutil.rmtree(job_dir, ignore_errors=True)
+    JOBS.pop(job_id, None)
+    return {"cleaned": True}
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Cloud T4 NVENC Converter</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px; min-height: 100vh;
+    font-family: system-ui, -apple-system, sans-serif;
+    background: #060812; color: #f8fafc;
+    display: flex; justify-content: center;
+  }
+  .wrap { width: 100%; max-width: 520px; }
+  h2 { margin: 4px 0 6px; color: #00f5ff; }
+  .sub { font-size: 13px; color: #94a3b8; margin-bottom: 14px; }
+  .card {
+    background: #11182b; border: 1px solid #22d3ee55;
+    border-radius: 16px; padding: 16px;
+    box-shadow: 0 0 24px #00f5ff1a;
+  }
+  label { display: block; font-size: 13px; color: #cbd5e1; margin-top: 12px; }
+  input, select, button {
+    width: 100%; padding: 12px; margin-top: 6px;
+    border-radius: 10px; border: 1px solid #334155;
+    background: #0b1020; color: #f8fafc; font-size: 15px;
+  }
+  button {
+    margin-top: 16px; border: none; cursor: pointer;
+    background: linear-gradient(90deg, #00f5ff, #38bdf8);
+    color: #04121f; font-weight: 800; font-size: 16px;
+  }
+  button:disabled { opacity: 0.5; }
+  progress { width: 100%; height: 18px; margin-top: 14px; accent-color: #00f5ff; }
+  pre {
+    background: #070b16; border: 1px solid #1e293b; border-radius: 10px;
+    padding: 12px; margin-top: 12px; white-space: pre-wrap;
+    font-size: 13px; color: #cbd5e1;
+  }
+  a.dl {
+    display: none; text-align: center; margin-top: 12px; padding: 13px;
+    border-radius: 10px; text-decoration: none; font-weight: 800;
+    background: #22c55e; color: #052e16;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h2>Colab T4 GPU Converter</h2>
+  <div class="sub">Parallel 5G Chunk Upload • CUDA NVDEC + NVENC • EST Time</div>
+  <div class="card">
+    <label>Select Video</label>
+    <input type="file" id="file" accept="video/*">
+
+    <label>Encoder Codec</label>
+    <select id="codec">
+      <option value="h264_nvenc">H.264 NVENC (Fastest / All Devices)</option>
+      <option value="hevc_nvenc">HEVC H.265 NVENC (Smaller File)</option>
+    </select>
+
+    <label>Speed Preset</label>
+    <select id="preset">
+      <option value="p1">P1 — Fastest</option>
+      <option value="p2" selected>P2 — Fast + High Quality (Recommended)</option>
+      <option value="p4">P4 — Balanced</option>
+    </select>
+
+    <label>Resolution</label>
+    <select id="height">
+      <option value="0" selected>Keep Original</option>
+      <option value="1080">1080p (Full HD)</option>
+      <option value="720">720p (HD)</option>
+    </select>
+
+    <label>Quality (CQ: Lower = Better, 18-28)</label>
+    <input type="number" id="cq" value="23" min="14" max="36">
+
+    <button id="btn" onclick="start()">Upload & Encode on T4</button>
+    <progress id="bar" value="0" max="100"></progress>
+    <pre id="log">Ready.</pre>
+    <a id="dl" class="dl">Download Encoded Video</a>
+  </div>
+</div>
+<script>
+async function start() {
+  const f = document.getElementById('file').files[0];
+  if (!f) return alert('Select a video file first');
+  const btn = document.getElementById('btn');
+  const log = document.getElementById('log');
+  const bar = document.getElementById('bar');
+  const dl = document.getElementById('dl');
+  btn.disabled = true;
+  dl.style.display = 'none';
+  bar.value = 0;
+
+  try {
+    log.textContent = 'Initializing upload...';
+    const initRes = await fetch('/api/upload/init', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({filename: f.name, size: f.size})
+    });
+    const {job_id} = await initRes.json();
+
+    // 4 MB chunks, 3 parallel streams for fast 5G upload
+    const CHUNK = 4 * 1024 * 1024;
+    const offsets = [];
+    for (let o = 0; o < f.size; o += CHUNK) offsets.push(o);
+
+    let uploaded = 0;
+    const t0 = performance.now();
+
+    async function worker() {
+      while (offsets.length) {
+        const offset = offsets.shift();
+        const slice = f.slice(offset, Math.min(offset + CHUNK, f.size));
+        const res = await fetch(`/api/upload/chunk/${job_id}?offset=${offset}`, {
+          method: 'PUT',
+          body: slice
+        });
+        if (!res.ok) throw new Error('Chunk upload failed');
+        uploaded += slice.size;
+        const pct = Math.min(100, (uploaded / f.size) * 100);
+        const mbps = (uploaded / (1024 * 1024)) / Math.max(0.1, (performance.now() - t0) / 1000);
+        bar.value = pct;
+        log.textContent = `Uploading: ${pct.toFixed(1)}% (${mbps.toFixed(1)} MB/s)`;
+      }
+    }
+    await Promise.all([worker(), worker(), worker()]);
+
+    const codec = document.getElementById('codec').value;
+    const preset = document.getElementById('preset').value;
+    const height = document.getElementById('height').value;
+    const cq = document.getElementById('cq').value;
+
+    await fetch(`/api/encode/${job_id}?codec=${codec}&preset=${preset}&height=${height}&cq=${cq}`, {
+      method: 'POST'
+    });
+
+    while (true) {
+      const s = await (await fetch(`/api/status/${job_id}`)).json();
+      bar.value = s.progress || 0;
+      log.textContent =
+        `Status: ${s.status.toUpperCase()} | ${s.progress}% | Speed: ${s.speed}\n` +
+        `ETA: ${s.eta_sec ?? '?'}s\n` +
+        `Started: ${s.started_est}`;
+
+      if (s.status === 'done') {
+        log.textContent += `\nFinished: ${s.finished_est}\nOutput Size: ${s.output_mb} MB`;
+        dl.href = `/api/download/${job_id}`;
+        dl.style.display = 'block';
+        break;
+      }
+      if (s.status === 'error') {
+        log.textContent = 'Encode Error:\n' + s.error;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 800));
+    }
+  } catch (e) {
+    log.textContent = 'Error: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+</script>
+</body>
+</html>"""
