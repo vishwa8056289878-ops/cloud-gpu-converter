@@ -1,487 +1,527 @@
 <!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>CUDA Forge — Cloud GPU Video Converter</title>
-  <script src="https://cdn.tailwindcss.com"></script>
   <style>
-    body { background: radial-gradient(circle at top, #131c31 0%, #090d16 65%); min-height: 100vh; }
-    .glass { background: rgba(17, 24, 39, 0.75); backdrop-filter: blur(14px); border: 1px solid rgba(255,255,255,0.08); }
+    :root {
+      --bg: #090d16;
+      --card: rgba(17, 24, 39, 0.85);
+      --border: rgba(255, 255, 255, 0.1);
+      --accent: #38bdf8;
+      --accent2: #818cf8;
+      --success: #34d399;
+      --danger: #f87171;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body {
+      background: radial-gradient(circle at top right, #1e1b4b, var(--bg) 55%);
+      color: var(--text);
+      min-height: 100vh;
+      padding: 16px;
+    }
+    .container { max-width: 720px; margin: 0 auto; }
+    .header {
+      display: flex; justify-content: space-between; align-items: center;
+      margin-bottom: 16px; gap: 10px; flex-wrap: wrap;
+    }
+    .brand h1 {
+      font-size: 1.4rem;
+      background: linear-gradient(90deg, var(--accent), var(--accent2));
+      -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+    }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      font-size: 0.78rem; padding: 6px 12px; border-radius: 999px;
+      background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.3);
+      color: var(--accent);
+    }
+    .badge.offline { background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.3); color: var(--danger); }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      backdrop-filter: blur(14px); border-radius: 16px;
+      padding: 18px; margin-bottom: 16px;
+    }
+    .dropzone {
+      position: relative;
+      border: 2px dashed rgba(56, 189, 248, 0.45);
+      border-radius: 14px; padding: 28px 16px; text-align: center;
+      background: rgba(56, 189, 248, 0.04); cursor: pointer;
+    }
+    .dropzone input[type="file"] {
+      position: absolute; inset: 0; width: 100%; height: 100%;
+      opacity: 0; cursor: pointer;
+    }
+    .dropzone .title { font-size: 1.05rem; font-weight: 600; margin-bottom: 6px; }
+    .dropzone .sub { font-size: 0.85rem; color: var(--muted); word-break: break-all; }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px; margin-top: 14px;
+    }
+    label.field-label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 5px; }
+    select, input[type="text"], input[type="number"] {
+      width: 100%; padding: 10px 12px; border-radius: 10px;
+      background: #0f172a; color: var(--text); border: 1px solid var(--border);
+      font-size: 0.9rem;
+    }
+    .toggle-row {
+      display: flex; align-items: center; justify-content: space-between;
+      margin-top: 14px; padding: 10px 12px; border-radius: 10px;
+      background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border);
+      font-size: 0.9rem;
+    }
+    .actions { display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+    button {
+      flex: 1; min-width: 140px; padding: 13px 16px; border: none; border-radius: 12px;
+      font-size: 0.95rem; font-weight: 600; cursor: pointer; transition: 0.2s;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-primary { background: linear-gradient(90deg, var(--accent), var(--accent2)); color: #090d16; }
+    .btn-danger { background: rgba(248, 113, 113, 0.2); color: var(--danger); border: 1px solid rgba(248, 113, 113, 0.4); }
+    .btn-success { background: var(--success); color: #06281e; text-decoration: none; display: inline-flex; justify-content: center; align-items: center; flex: 1; padding: 13px 16px; border-radius: 12px; font-weight: 700; }
+    .progress-wrap { margin-top: 14px; }
+    .bar-bg { width: 100%; height: 12px; border-radius: 999px; background: #1e293b; overflow: hidden; }
+    .bar-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--success)); transition: width 0.25s ease; }
+    .stats {
+      display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+      font-size: 0.82rem; color: var(--muted); margin-top: 8px;
+    }
+    .status-text { font-size: 0.9rem; margin-bottom: 8px; font-weight: 500; }
+    .error-box {
+      margin-top: 10px; padding: 10px 12px; border-radius: 10px;
+      background: rgba(248, 113, 113, 0.14); border: 1px solid rgba(248, 113, 113, 0.4);
+      color: #fecaca; font-size: 0.85rem; display: none; word-break: break-word;
+    }
   </style>
 </head>
-<body class="text-slate-100 antialiased pb-12">
-  <div class="max-w-2xl mx-auto px-4 pt-5 space-y-5">
-
-    <!-- Header + GPU Health Badge -->
-    <header class="glass rounded-2xl p-4 flex items-center justify-between gap-3">
-      <div>
-        <h1 class="text-lg font-bold tracking-tight bg-gradient-to-r from-emerald-400 to-cyan-400 bg-clip-text text-transparent">
-          CUDA Forge Converter
-        </h1>
-        <p id="gpuBadge" class="text-xs text-slate-400 mt-0.5 flex items-center gap-1.5">
-          <span class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
-          Checking Cloud NVIDIA GPU...
-        </p>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="brand">
+        <h1>CUDA Forge</h1>
       </div>
-      <button onclick="toggleSettings(true)" class="p-2.5 rounded-xl bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-slate-200" title="Settings">
-        ⚙️
-      </button>
-    </header>
+      <div id="gpuBadge" class="badge">Checking GPU...</div>
+    </div>
 
-    <!-- Upload Dropzone -->
-    <section id="dropZone" onclick="document.getElementById('fileInput').click()"
-      class="glass rounded-2xl p-7 text-center border-2 border-dashed border-cyan-500/40 hover:border-cyan-400 transition cursor-pointer">
-      <input id="fileInput" type="file" accept="video/*,*/*" class="hidden" />
-      <div class="text-4xl mb-2">🎬</div>
-      <p id="fileLabel" class="font-semibold text-sm text-slate-200">Tap to choose a video from your phone</p>
-      <p id="fileSub" class="text-xs text-slate-400 mt-1">MP4, MKV, MOV, WebM • 3x Parallel 5G Turbo Upload</p>
-    </section>
+    <div class="card">
+      <div class="dropzone">
+        <input type="file" id="fileInput" accept="video/*,.mkv,.mp4,.mov,.webm,.avi" />
+        <div class="title" id="dropTitle">Tap to Select Video</div>
+        <div class="sub" id="fileInfo">MP4, MKV, MOV, WebM — direct fast chunked upload</div>
+      </div>
 
-    <!-- Conversion Controls -->
-    <section class="glass rounded-2xl p-5 space-y-4">
-      <div class="grid grid-cols-2 gap-3">
+      <div class="grid">
         <div>
-          <label class="block text-xs text-slate-400 mb-1">Output Container</label>
-          <select id="outputFormat" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
-            <option value="mp4">MP4 (Universal)</option>
-            <option value="mkv">MKV (Matroska)</option>
-            <option value="mov">MOV (QuickTime)</option>
-            <option value="webm">WebM (Web)</option>
+          <label class="field-label">Format</label>
+          <select id="format">
+            <option value="mp4" selected>MP4</option>
+            <option value="mkv">MKV</option>
+            <option value="mov">MOV</option>
+            <option value="webm">WebM</option>
           </select>
         </div>
         <div>
-          <label class="block text-xs text-slate-400 mb-1">Video Encoder</label>
-          <select id="videoCodec" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
-            <option value="h264">H.264 (NVENC)</option>
-            <option value="hevc">H.265 / HEVC (NVENC)</option>
-            <option value="av1">AV1 (Auto-Fallback)</option>
+          <label class="field-label">GPU Codec</label>
+          <select id="codec">
+            <option value="hevc_nvenc" selected>H.265 / HEVC (NVENC)</option>
+            <option value="h264_nvenc">H.264 (NVENC)</option>
+            <option value="av1_nvenc">AV1 (Auto-fallback)</option>
           </select>
         </div>
         <div>
-          <label class="block text-xs text-slate-400 mb-1">Resolution (GPU Scale)</label>
-          <select id="resolution" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
-            <option value="original">Original (Zero-Copy Fast)</option>
-            <option value="2160">4K (2160p)</option>
-            <option value="1080">1080p Full HD</option>
-            <option value="720">720p HD</option>
-            <option value="480">480p SD</option>
-          </select>
-        </div>
-        <div>
-          <label class="block text-xs text-slate-400 mb-1">NVENC Speed Preset</label>
-          <select id="preset" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
-            <option value="p1" selected>p1 (Turbo Max Speed)</option>
+          <label class="field-label">Speed Preset</label>
+          <select id="preset">
+            <option value="p1" selected>p1 (Fastest)</option>
             <option value="p2">p2 (Very Fast)</option>
             <option value="p4">p4 (Balanced)</option>
             <option value="p6">p6 (High Quality)</option>
-            <option value="p7">p7 (Best Quality)</option>
+            <option value="p7">p7 (Max Quality)</option>
           </select>
         </div>
-      </div>
-
-      <div class="grid grid-cols-2 gap-3">
         <div>
-          <label class="block text-xs text-slate-400 mb-1">Rate Control</label>
-          <select id="rateMode" onchange="toggleRateInput()" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
-            <option value="cq">Constant Quality (CQ)</option>
+          <label class="field-label">Resolution</label>
+          <select id="resolution">
+            <option value="original" selected>Original</option>
+            <option value="2160p">4K (2160p)</option>
+            <option value="1080p">1080p</option>
+            <option value="720p">720p</option>
+            <option value="480p">480p</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label">Quality Mode</label>
+          <select id="qualityMode">
+            <option value="cq" selected>Constant Quality (CQ)</option>
             <option value="bitrate">Target Bitrate</option>
           </select>
         </div>
-        <div id="cqBox">
-          <label class="block text-xs text-slate-400 mb-1">CQ Quality (<span id="cqNum">23</span>)</label>
-          <input id="cqValue" type="range" min="14" max="36" value="23" oninput="cqNum.innerText=this.value" class="w-full accent-cyan-400 mt-2" />
+        <div id="cqWrap">
+          <label class="field-label">CQ Value (18=High, 28=Small)</label>
+          <input type="number" id="cq" value="24" min="12" max="40" />
         </div>
-        <div id="bitrateBox" class="hidden">
-          <label class="block text-xs text-slate-400 mb-1">Target Bitrate</label>
-          <input id="bitrate" type="text" value="6M" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm" />
+        <div id="bitrateWrap" style="display:none;">
+          <label class="field-label">Target Bitrate (e.g. 5M)</label>
+          <input type="text" id="bitrate" value="5M" />
         </div>
-      </div>
-
-      <div class="grid grid-cols-2 gap-3 items-center pt-1">
         <div>
-          <label class="block text-xs text-slate-400 mb-1">Audio Track</label>
-          <select id="audioMode" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm">
-            <option value="auto" selected>Fast Auto Copy / Safe</option>
-            <option value="copy">Direct Stream Copy</option>
+          <label class="field-label">Audio</label>
+          <select id="audioMode">
+            <option value="auto" selected>Auto (Fast Copy if Compatible)</option>
+            <option value="copy">Force Stream Copy</option>
             <option value="aac">AAC 192k</option>
-            <option value="opus">Opus 160k</option>
+            <option value="opus">Opus 128k</option>
           </select>
         </div>
-        <label class="flex items-center gap-2.5 pt-4 cursor-pointer text-sm text-slate-300">
-          <input id="hdrToSdr" type="checkbox" class="w-4 h-4 accent-cyan-400 rounded" />
-          HDR → SDR Tone Map
-        </label>
       </div>
 
-      <button id="startBtn" onclick="startConversion()"
-        class="w-full py-3.5 rounded-xl font-bold text-slate-950 bg-gradient-to-r from-emerald-400 to-cyan-400 hover:opacity-95 active:scale-[0.99] transition">
-        🚀 Convert with Cloud GPU
-      </button>
-    </section>
-
-    <!-- Live Progress Card -->
-    <section id="progressCard" class="glass rounded-2xl p-5 hidden space-y-3">
-      <div class="flex justify-between items-center text-sm gap-2">
-        <span id="statusText" class="font-semibold text-cyan-300 truncate">Starting...</span>
-        <span id="pctText" class="font-mono font-bold shrink-0">0%</span>
-      </div>
-      <div class="w-full h-3 bg-slate-800 rounded-full overflow-hidden">
-        <div id="progressBar" class="h-full w-0 bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-200"></div>
-      </div>
-      <div class="grid grid-cols-3 text-xs text-slate-400 font-mono text-center pt-1">
-        <div>FPS/Rate: <span id="fpsText" class="text-slate-200">0</span></div>
-        <div>Speed: <span id="speedText" class="text-slate-200">0x</span></div>
-        <div>ETA: <span id="etaText" class="text-slate-200">--</span></div>
+      <div class="toggle-row">
+        <span>HDR to SDR Tone Mapping</span>
+        <input type="checkbox" id="hdrToSdr" />
       </div>
 
-      <button id="cancelBtn" onclick="stopProgress()"
-        class="hidden w-full py-2.5 rounded-xl font-bold text-sm bg-rose-500/20 text-rose-300 border border-rose-500/50 hover:bg-rose-500/30 transition">
-        ⏹ Stop / Cancel
-      </button>
-
-      <a id="downloadBtn" href="#" class="hidden block text-center w-full py-3 rounded-xl font-bold bg-emerald-500 text-slate-950 mt-2">
-        ⬇️ Download Converted Video
-      </a>
-      <p id="errorBox" class="hidden text-xs text-rose-400 bg-rose-950/50 border border-rose-800 rounded-xl p-3"></p>
-    </section>
-
-  </div>
-
-  <!-- Settings Modal -->
-  <div id="settingsModal" class="fixed inset-0 bg-black/70 backdrop-blur-sm hidden items-center justify-center p-4 z-50">
-    <div class="glass rounded-2xl p-5 w-full max-w-md space-y-4">
-      <div class="flex justify-between items-center">
-        <h2 class="font-bold text-base">Web Backend Override</h2>
-        <button onclick="toggleSettings(false)" class="text-slate-400 text-lg">✕</button>
+      <div class="actions">
+        <button id="startBtn" class="btn-primary" disabled>Start GPU Convert</button>
+        <button id="stopBtn" class="btn-danger" style="display:none;">Stop / Cancel</button>
       </div>
-      <div>
-        <label class="block text-xs text-slate-400 mb-1">Leave blank when using APK Settings or direct link</label>
-        <input id="apiBaseInput" type="url" placeholder="Auto (same server)"
-          class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-sm" />
+
+      <div class="progress-wrap">
+        <div class="status-text" id="statusText">Ready</div>
+        <div class="bar-bg"><div class="bar-fill" id="progressBar"></div></div>
+        <div class="stats">
+          <span id="pctStat">0%</span>
+          <span id="speedStat">Speed: --</span>
+          <span id="fpsStat">FPS: --</span>
+          <span id="etaStat">ETA: --</span>
+        </div>
       </div>
-      <button onclick="saveSettings()" class="w-full py-2.5 rounded-xl bg-cyan-400 text-slate-950 font-bold text-sm">
-        Save & Reconnect GPU
-      </button>
+
+      <div id="errorBox" class="error-box"></div>
+      <div id="downloadWrap" class="actions" style="display:none;">
+        <a id="downloadLink" class="btn-success" href="#" download>Download Converted Video</a>
+      </div>
     </div>
   </div>
 
   <script>
-    let selectedFile = null;
-    let isBusy = false;
-    let userCancelled = false;
-    let activeXhrs = [];
-    let currentUploadId = null;
-    let currentJobId = null;
-    let activeWs = null;
-    let pollTimer = null;
-
-    // Always use current server origin when served over HTTP/HTTPS (prevents stale URL bug in APK)
-    let apiBase = location.protocol.startsWith("http") ? "" : (localStorage.getItem("gpu_api_base") || "");
+    const rawStored = localStorage.getItem("gpu_api_base") || "";
+    const apiBase = location.protocol.startsWith("http") ? "" : rawStored.replace(/\/+$/, "");
 
     const fileInput = document.getElementById("fileInput");
-    fileInput.addEventListener("change", (e) => {
-      if (e.target.files && e.target.files.length > 0) {
-        selectedFile = e.target.files[0];
-        document.getElementById("fileLabel").innerText = selectedFile.name;
-        document.getElementById("fileSub").innerText = `${(selectedFile.size / (1024 * 1024)).toFixed(1)} MB ready`;
-        document.getElementById("errorBox").classList.add("hidden");
-      }
+    const dropTitle = document.getElementById("dropTitle");
+    const fileInfo = document.getElementById("fileInfo");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const statusText = document.getElementById("statusText");
+    const progressBar = document.getElementById("progressBar");
+    const pctStat = document.getElementById("pctStat");
+    const speedStat = document.getElementById("speedStat");
+    const fpsStat = document.getElementById("fpsStat");
+    const etaStat = document.getElementById("etaStat");
+    const errorBox = document.getElementById("errorBox");
+    const downloadWrap = document.getElementById("downloadWrap");
+    const downloadLink = document.getElementById("downloadLink");
+    const qualityMode = document.getElementById("qualityMode");
+
+    let selectedFile = null;
+    let currentUploadId = null;
+    let currentJobId = null;
+    let isCancelled = false;
+    let activeXhrs = [];
+    let pollTimer = null;
+    let ws = null;
+
+    qualityMode.addEventListener("change", () => {
+      const isBr = qualityMode.value === "bitrate";
+      document.getElementById("cqWrap").style.display = isBr ? "none" : "block";
+      document.getElementById("bitrateWrap").style.display = isBr ? "block" : "none";
     });
 
-    function formatEta(sec) {
-      if (sec === null || sec === undefined || sec < 0 || Number.isNaN(sec)) return "calc...";
-      sec = Math.round(sec);
-      if (sec < 60) return `${sec}s`;
-      const h = Math.floor(sec / 3600);
-      const m = Math.floor((sec % 3600) / 60);
-      const s = sec % 60;
-      if (h > 0) return `${h}h ${m}m`;
-      return `${m}m ${s.toString().padStart(2, "0")}s`;
+    function showError(msg) {
+      errorBox.textContent = msg;
+      errorBox.style.display = "block";
+    }
+    function clearError() {
+      errorBox.textContent = "";
+      errorBox.style.display = "none";
     }
 
-    function toggleRateInput() {
-      const mode = document.getElementById("rateMode").value;
-      document.getElementById("cqBox").classList.toggle("hidden", mode !== "cq");
-      document.getElementById("bitrateBox").classList.toggle("hidden", mode !== "bitrate");
+    function apiHeaders(extra = {}) {
+      return Object.assign({ "X-Pinggy-No-Screen": "1" }, extra);
     }
 
-    function toggleSettings(show) {
-      document.getElementById("apiBaseInput").value = apiBase;
-      const modal = document.getElementById("settingsModal");
-      modal.classList.toggle("hidden", !show);
-      modal.classList.toggle("flex", show);
-    }
-
-    function saveSettings() {
-      apiBase = document.getElementById("apiBaseInput").value.trim().replace(/\/+$/, "");
-      if (apiBase) localStorage.setItem("gpu_api_base", apiBase);
-      else localStorage.removeItem("gpu_api_base");
-      toggleSettings(false);
-      fetchGpuStatus();
-    }
-
-    async function fetchGpuStatus() {
-      if (isBusy) return;
-      const badge = document.getElementById("gpuBadge");
-      try {
-        const res = await fetch(`${apiBase}/api/gpu-status`, { headers: { "X-Pinggy-No-Screen": "1" } });
-        const data = await res.json();
-        if (data.has_cuda) {
-          badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-400"></span> ${data.gpu_name} • ${data.vram_used_mb}/${data.vram_total_mb} MB VRAM`;
-        } else {
-          badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-400"></span> CPU Fallback Mode`;
-        }
-      } catch {
-        badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-rose-500"></span> Disconnected (Tap top ⚙️ Settings)`;
-      }
-    }
-
-    async function uploadRawChunk(url, blob, onByteProgress) {
-      if (userCancelled) throw new Error("Cancelled");
-      // Read slice to ArrayBuffer first so Android WebView content:// URIs never stall
-      const buffer = await blob.arrayBuffer();
-
+    function readBlobAsArrayBuffer(blob) {
+      if (blob.arrayBuffer) return blob.arrayBuffer();
       return new Promise((resolve, reject) => {
-        if (userCancelled) return reject(new Error("Cancelled"));
-        const xhr = new XMLHttpRequest();
-        activeXhrs.push(xhr);
-        xhr.open("POST", url);
-        xhr.setRequestHeader("Content-Type", "application/octet-stream");
-        xhr.setRequestHeader("X-Pinggy-No-Screen", "1");
-        xhr.timeout = 120000;
-        xhr.upload.onprogress = (ev) => {
-          if (ev.lengthComputable) onByteProgress(ev.loaded);
-        };
-        const cleanup = () => { activeXhrs = activeXhrs.filter((x) => x !== xhr); };
-        xhr.onload = () => {
-          cleanup();
-          if (xhr.status >= 200 && xhr.status < 300) {
-            onByteProgress(buffer.byteLength);
-            resolve();
-          } else reject(new Error(`Upload HTTP ${xhr.status}`));
-        };
-        xhr.onerror = () => { cleanup(); reject(new Error("Network error during chunk upload")); };
-        xhr.ontimeout = () => { cleanup(); reject(new Error("Chunk upload timeout")); };
-        xhr.onabort = () => { cleanup(); reject(new Error("Cancelled")); };
-        xhr.send(buffer);
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = () => reject(reader.error || new Error("File read failed"));
+        reader.readAsArrayBuffer(blob);
       });
     }
 
-    async function uploadChunkWithRetry(url, blob, onByteProgress) {
-      for (let attempt = 1; attempt <= 4; attempt++) {
-        if (userCancelled) throw new Error("Cancelled");
-        try {
-          await uploadRawChunk(url, blob, onByteProgress);
-          return;
-        } catch (err) {
-          if (userCancelled || err.message === "Cancelled") throw err;
-          onByteProgress(0);
-          if (attempt === 4) throw err;
-          await new Promise((r) => setTimeout(r, 1000 * attempt));
-        }
+    async function checkGpu() {
+      const badge = document.getElementById("gpuBadge");
+      try {
+        const res = await fetch(`${apiBase}/api/gpu-status`, { headers: apiHeaders() });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        badge.textContent = data.gpu_available
+          ? `${data.gpu_name} (${data.vram_total})`
+          : `CPU Mode (${data.gpu_name})`;
+        badge.classList.remove("offline");
+      } catch (e) {
+        badge.textContent = "Server Offline";
+        badge.classList.add("offline");
       }
     }
+    checkGpu();
 
-    async function stopProgress() {
-      userCancelled = true;
-      document.getElementById("cancelBtn").disabled = true;
-      document.getElementById("statusText").innerText = "Stopping...";
-
-      activeXhrs.forEach((x) => { try { x.abort(); } catch {} });
-      activeXhrs = [];
-      if (activeWs) { try { activeWs.close(); } catch {} activeWs = null; }
-      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-
-      if (currentUploadId) {
-        try { await fetch(`${apiBase}/api/upload/cancel/${currentUploadId}`, { method: "POST" }); } catch {}
-        currentUploadId = null;
-      }
-      if (currentJobId) {
-        try { await fetch(`${apiBase}/api/job/${currentJobId}/cancel`, { method: "POST" }); } catch {}
-        currentJobId = null;
-      }
-
-      isBusy = false;
-      document.getElementById("cancelBtn").classList.add("hidden");
-      document.getElementById("cancelBtn").disabled = false;
-      document.getElementById("startBtn").disabled = false;
-      updateBar("Stopped by user", 0, "0", "0x", "--");
-    }
-
-    async function startConversion() {
-      const card = document.getElementById("progressCard");
-      const errBox = document.getElementById("errorBox");
-      const dlBtn = document.getElementById("downloadBtn");
-      const cancelBtn = document.getElementById("cancelBtn");
-      const btn = document.getElementById("startBtn");
-
-      if (!selectedFile) {
-        card.classList.remove("hidden");
-        errBox.innerText = "Please tap the box above and choose a video file first.";
-        errBox.classList.remove("hidden");
+    fileInput.addEventListener("change", () => {
+      clearError();
+      downloadWrap.style.display = "none";
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) {
+        selectedFile = null;
+        startBtn.disabled = true;
         return;
       }
+      if (file.size === 0) {
+        showError("Selected file appears empty or unreadable by WebView.");
+        selectedFile = null;
+        startBtn.disabled = true;
+        return;
+      }
+      selectedFile = file;
+      const mb = (file.size / (1024 * 1024)).toFixed(1);
+      dropTitle.textContent = file.name;
+      fileInfo.textContent = `${mb} MB ready to upload`;
+      startBtn.disabled = false;
+      statusText.textContent = "File selected — tap Start GPU Convert";
+    });
 
-      userCancelled = false;
-      isBusy = true;
-      currentUploadId = null;
-      currentJobId = null;
-      btn.disabled = true;
-      card.classList.remove("hidden");
-      cancelBtn.classList.remove("hidden");
-      dlBtn.classList.add("hidden");
-      errBox.classList.add("hidden");
-      updateBar("Connecting to Colab server...", 0, "0", "Init", "calc...");
+    function setProgress(pct, status, speed = "--", fps = "--", eta = "--") {
+      const clamped = Math.max(0, Math.min(100, pct));
+      progressBar.style.width = `${clamped}%`;
+      pctStat.textContent = `${clamped.toFixed(1)}%`;
+      statusText.textContent = status;
+      speedStat.textContent = `Speed: ${speed}`;
+      fpsStat.textContent = `FPS: ${fps}`;
+      etaStat.textContent = `ETA: ${eta}`;
+    }
 
-      try {
-        const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB chunks for smooth Android WebView RAM & 5G
-        const totalChunks = Math.ceil(selectedFile.size / CHUNK_SIZE);
+    function uploadChunkWithRetry(uploadId, idx, offset, arrayBuf, onBytes) {
+      const maxRetries = 4;
+      return new Promise((resolve, reject) => {
+        let attempt = 0;
+        const sendAttempt = () => {
+          if (isCancelled) return reject(new Error("Cancelled"));
+          attempt++;
+          const xhr = new XMLHttpRequest();
+          activeXhrs.push(xhr);
+          let lastLoaded = 0;
 
-        const initForm = new FormData();
-        initForm.append("filename", selectedFile.name);
-        initForm.append("total_size", selectedFile.size);
-        initForm.append("total_chunks", totalChunks);
+          xhr.open("POST", `${apiBase}/api/upload/chunk/${uploadId}?chunk_index=${idx}&offset=${offset}`, true);
+          xhr.setRequestHeader("Content-Type", "application/octet-stream");
+          xhr.setRequestHeader("X-Pinggy-No-Screen", "1");
+          xhr.timeout = 120000;
 
-        const initRes = await fetch(`${apiBase}/api/upload/init`, {
-          method: "POST",
-          headers: { "X-Pinggy-No-Screen": "1" },
-          body: initForm,
-        });
-        if (!initRes.ok) throw new Error(`Server init failed (HTTP ${initRes.status})`);
-        const { upload_id } = await initRes.json();
-        currentUploadId = upload_id;
+          xhr.upload.onprogress = (e) => {
+            if (e.lengthComputable) {
+              const delta = e.loaded - lastLoaded;
+              lastLoaded = e.loaded;
+              if (delta > 0) onBytes(delta);
+            }
+          };
 
-        const loadedPerChunk = new Array(totalChunks).fill(0);
-        const samples = [];
-        let nextIndex = 0;
-        let lastUi = 0;
-
-        const updateUploadUI = (force = false) => {
-          if (userCancelled) return;
-          const now = Date.now();
-          if (!force && now - lastUi < 250) return;
-          lastUi = now;
-
-          const uploadedBytes = loadedPerChunk.reduce((a, b) => a + b, 0);
-          samples.push({ t: now, b: uploadedBytes });
-          while (samples.length > 2 && now - samples[0].t > 5000) samples.shift();
-
-          const dt = Math.max(0.5, (now - samples[0].t) / 1000);
-          const db = Math.max(0, uploadedBytes - samples[0].b);
-          const mbps = (db / (1024 * 1024)) / dt;
-          const pct = Math.min(100, Math.round((uploadedBytes / selectedFile.size) * 100));
-          const remSec = mbps > 0.05 ? ((selectedFile.size - uploadedBytes) / (1024 * 1024)) / mbps : -1;
-          const mbDone = (uploadedBytes / (1024 * 1024)).toFixed(1);
-          const mbTot = (selectedFile.size / (1024 * 1024)).toFixed(1);
-
-          updateBar(`Uploading (${mbDone}/${mbTot} MB)...`, pct, `${mbps.toFixed(2)} MB/s`, "3x Turbo", formatEta(remSec));
-        };
-
-        async function worker() {
-          while (nextIndex < totalChunks && !userCancelled) {
-            const idx = nextIndex++;
-            const start = idx * CHUNK_SIZE;
-            const blob = selectedFile.slice(start, Math.min(selectedFile.size, start + CHUNK_SIZE));
-            await uploadChunkWithRetry(
-              `${apiBase}/api/upload/chunk/${upload_id}?chunk_index=${idx}&offset=${start}`,
-              blob,
-              (bytes) => {
-                loadedPerChunk[idx] = bytes;
-                updateUploadUI(false);
+          xhr.onload = () => {
+            activeXhrs = activeXhrs.filter(x => x !== xhr);
+            if (xhr.status >= 200 && xhr.status < 300) {
+              if (lastLoaded < arrayBuf.byteLength) {
+                onBytes(arrayBuf.byteLength - lastLoaded);
               }
-            );
-          }
-        }
+              resolve();
+            } else if (attempt < maxRetries && !isCancelled) {
+              if (lastLoaded > 0) onBytes(-lastLoaded);
+              setTimeout(sendAttempt, attempt * 1000);
+            } else {
+              reject(new Error(`Chunk ${idx} failed (${xhr.status})`));
+            }
+          };
 
-        await Promise.all(Array.from({ length: Math.min(3, totalChunks) }, () => worker()));
-        if (userCancelled) return;
+          xhr.onerror = xhr.ontimeout = () => {
+            activeXhrs = activeXhrs.filter(x => x !== xhr);
+            if (attempt < maxRetries && !isCancelled) {
+              if (lastLoaded > 0) onBytes(-lastLoaded);
+              setTimeout(sendAttempt, attempt * 1000);
+            } else {
+              reject(new Error(`Network error on chunk ${idx}`));
+            }
+          };
 
-        updateBar("Starting CUDA GPU...", 100, "-", "-", "calc...");
-
-        const compForm = new FormData();
-        compForm.append("output_format", document.getElementById("outputFormat").value);
-        compForm.append("video_codec", document.getElementById("videoCodec").value);
-        compForm.append("preset", document.getElementById("preset").value);
-        compForm.append("rate_mode", document.getElementById("rateMode").value);
-        compForm.append("cq_value", document.getElementById("cqValue").value);
-        compForm.append("bitrate", document.getElementById("bitrate").value);
-        compForm.append("resolution", document.getElementById("resolution").value);
-        compForm.append("audio_mode", document.getElementById("audioMode").value);
-        compForm.append("hdr_to_sdr", document.getElementById("hdrToSdr").checked);
-
-        const compRes = await fetch(`${apiBase}/api/upload/complete/${upload_id}`, {
-          method: "POST",
-          headers: { "X-Pinggy-No-Screen": "1" },
-          body: compForm,
-        });
-        if (!compRes.ok) throw new Error(`Upload complete failed (HTTP ${compRes.status})`);
-        const { job_id } = await compRes.json();
-        currentUploadId = null;
-        currentJobId = job_id;
-
-        let done = false;
-        const finishJob = () => {
-          done = true;
-          isBusy = false;
-          cancelBtn.classList.add("hidden");
-          btn.disabled = false;
-          if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-          if (activeWs) { try { activeWs.close(); } catch {} activeWs = null; }
+          xhr.send(arrayBuf);
         };
+        sendAttempt();
+      });
+    }
 
-        const handleState = (d) => {
-          if (done || userCancelled) return;
-          if (d.status === "processing" || d.status === "queued" || d.status === "probing") {
-            updateBar(`GPU Encoding (${d.encoder_used || "CUDA"})...`, d.percent, d.fps, d.speed, formatEta(d.eta_seconds));
-          } else if (d.status === "completed") {
-            finishJob();
-            updateBar("Completed!", 100, d.fps, d.speed, "0s");
-            dlBtn.href = `${apiBase}${d.download_url}`;
-            dlBtn.classList.remove("hidden");
-          } else if (d.status === "cancelled") {
-            finishJob();
-            updateBar("Stopped by user", 0, "0", "0x", "--");
-          } else if (d.status === "failed") {
-            finishJob();
-            errBox.innerText = `Error: ${d.error}`;
-            errBox.classList.remove("hidden");
-          }
-        };
+    async function uploadFileParallel(file) {
+      const initRes = await fetch(`${apiBase}/api/upload/init`, {
+        method: "POST",
+        headers: apiHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ filename: file.name, total_size: file.size }),
+      });
+      if (!initRes.ok) throw new Error(`Upload init failed (${initRes.status})`);
+      const { upload_id } = await initRes.json();
+      currentUploadId = upload_id;
 
-        const wsOrigin = (apiBase || location.origin).replace(/^http/, "ws");
-        activeWs = new WebSocket(`${wsOrigin}/ws/progress/${job_id}`);
-        activeWs.onmessage = (ev) => handleState(JSON.parse(ev.data));
+      const chunkSize = 2 * 1024 * 1024; // 2 MB
+      const totalChunks = Math.ceil(file.size / chunkSize);
+      let nextIdx = 0;
+      let uploadedBytes = 0;
+      const startTime = Date.now();
 
-        pollTimer = setInterval(async () => {
-          if (done || userCancelled) return;
-          try {
-            const r = await fetch(`${apiBase}/api/job/${job_id}`, { headers: { "X-Pinggy-No-Screen": "1" } });
-            if (r.ok) handleState(await r.json());
-          } catch {}
-        }, 1500);
-      } catch (e) {
-        if (!userCancelled) {
-          isBusy = false;
-          cancelBtn.classList.add("hidden");
-          errBox.innerText = `Upload error: ${e.message}`;
-          errBox.classList.remove("hidden");
-          btn.disabled = false;
+      const updateUploadUi = (delta) => {
+        uploadedBytes = Math.max(0, Math.min(file.size, uploadedBytes + delta));
+        const elapsed = Math.max(0.2, (Date.now() - startTime) / 1000);
+        const bps = uploadedBytes / elapsed;
+        const mbps = ((bps * 8) / 1_000_000).toFixed(1);
+        const remSec = bps > 100 ? Math.round((file.size - uploadedBytes) / bps) : 0;
+        const etaStr = remSec >= 60 ? `${Math.floor(remSec / 60)}m ${remSec % 60}s` : `${remSec}s`;
+        const pct = (uploadedBytes / file.size) * 100;
+        setProgress(pct, `Uploading (${mbps} Mbps)...`, `${mbps} Mbps`, "--", etaStr);
+      };
+
+      const worker = async () => {
+        while (!isCancelled) {
+          const idx = nextIdx++;
+          if (idx >= totalChunks) break;
+          const start = idx * chunkSize;
+          const end = Math.min(file.size, start + chunkSize);
+          const buf = await readBlobAsArrayBuffer(file.slice(start, end));
+          await uploadChunkWithRetry(upload_id, idx, start, buf, updateUploadUi);
         }
+      };
+
+      const workers = Array.from({ length: Math.min(3, totalChunks) }, () => worker());
+      await Promise.all(workers);
+      if (isCancelled) throw new Error("Upload cancelled");
+
+      const options = {
+        format: document.getElementById("format").value,
+        codec: document.getElementById("codec").value,
+        preset: document.getElementById("preset").value,
+        resolution: document.getElementById("resolution").value,
+        quality_mode: qualityMode.value,
+        cq: parseInt(document.getElementById("cq").value || "24", 10),
+        bitrate: document.getElementById("bitrate").value || "5M",
+        audio_mode: document.getElementById("audioMode").value,
+        hdr_to_sdr: document.getElementById("hdrToSdr").checked,
+      };
+
+      const compRes = await fetch(`${apiBase}/api/upload/complete/${upload_id}`, {
+        method: "POST",
+        headers: apiHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(options),
+      });
+      if (!compRes.ok) throw new Error(`Failed to queue job (${compRes.status})`);
+      currentUploadId = null;
+      const { job_id } = await compRes.json();
+      return job_id;
+    }
+
+    function handleJobUpdate(data) {
+      if (data.status === "queued") {
+        setProgress(0, "Queued on GPU server...", "--", "--", data.eta || "Queued");
+      } else if (data.status === "processing") {
+        setProgress(data.progress || 0, "Encoding on Cloud GPU...", data.speed || "--", data.fps || "--", data.eta || "--");
+      } else if (data.status === "completed") {
+        stopMonitoring();
+        setProgress(100, "Conversion Complete!", data.speed || "--", data.fps || "--", "Done");
+        downloadLink.href = `${apiBase}/api/download/${data.job_id}`;
+        downloadLink.setAttribute("download", data.output_filename || "converted.mp4");
+        downloadWrap.style.display = "flex";
+        resetButtons();
+      } else if (data.status === "failed") {
+        stopMonitoring();
+        showError(data.error || "Conversion failed");
+        setProgress(0, "Failed");
+        resetButtons();
+      } else if (data.status === "cancelled") {
+        stopMonitoring();
+        setProgress(0, "Cancelled");
+        resetButtons();
       }
     }
 
-    function updateBar(label, pct, fps, speed, eta) {
-      document.getElementById("statusText").innerText = label;
-      document.getElementById("pctText").innerText = `${pct}%`;
-      document.getElementById("progressBar").style.width = `${pct}%`;
-      document.getElementById("fpsText").innerText = fps;
-      document.getElementById("speedText").innerText = speed;
-      document.getElementById("etaText").innerText = eta;
+    function startMonitoring(jobId) {
+      const origin = apiBase || location.origin;
+      const wsUrl = origin.replace(/^http/, "ws") + `/ws/progress/${jobId}`;
+      try {
+        ws = new WebSocket(wsUrl);
+        ws.onmessage = (ev) => handleJobUpdate(JSON.parse(ev.data));
+      } catch (_) {}
+
+      pollTimer = setInterval(async () => {
+        try {
+          const r = await fetch(`${apiBase}/api/job/${jobId}`, { headers: apiHeaders() });
+          if (r.ok) handleJobUpdate(await r.json());
+        } catch (_) {}
+      }, 1500);
     }
 
-    fetchGpuStatus();
-    setInterval(fetchGpuStatus, 10000);
+    function stopMonitoring() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+    }
+
+    function resetButtons() {
+      startBtn.disabled = !selectedFile;
+      stopBtn.style.display = "none";
+      currentJobId = null;
+      currentUploadId = null;
+    }
+
+    startBtn.addEventListener("click", async () => {
+      if (!selectedFile) return;
+      clearError();
+      downloadWrap.style.display = "none";
+      isCancelled = false;
+      startBtn.disabled = true;
+      stopBtn.style.display = "block";
+      setProgress(0, "Starting upload...");
+
+      try {
+        const jobId = await uploadFileParallel(selectedFile);
+        currentJobId = jobId;
+        setProgress(0, "Queued on GPU server...");
+        startMonitoring(jobId);
+      } catch (err) {
+        if (!isCancelled) {
+          showError(err.message || "Upload failed");
+          setProgress(0, "Error");
+        }
+        resetButtons();
+      }
+    });
+
+    stopBtn.addEventListener("click", async () => {
+      isCancelled = true;
+      activeXhrs.forEach(x => { try { x.abort(); } catch (_) {} });
+      activeXhrs = [];
+      stopMonitoring();
+
+      if (currentUploadId) {
+        fetch(`${apiBase}/api/upload/cancel/${currentUploadId}`, { method: "POST", headers: apiHeaders() }).catch(() => {});
+      }
+      if (currentJobId) {
+        fetch(`${apiBase}/api/job/${currentJobId}/cancel`, { method: "POST", headers: apiHeaders() }).catch(() => {});
+      }
+      setProgress(0, "Cancelled");
+      resetButtons();
+    });
   </script>
 </body>
 </html>
